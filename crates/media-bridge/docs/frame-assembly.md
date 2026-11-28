@@ -40,8 +40,9 @@ An assembled frame containing compressed media bytes and metadata.
 containers. Values belong to one RTP stream; audio and video timestamps are not
 automatically synchronized or directly comparable across streams.
 
-These input/output types are available in `src/frame.rs`. Receive buffering and
-server integration are not implemented yet. The RTP header and sender report
+These input/output types are available in `src/frame.rs`. Packet insertion is
+implemented in `src/buffer_rx.rs`; frame extraction, waiting/recovery and server
+integration are not implemented yet. The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
 ## Receiving packets: `push()`

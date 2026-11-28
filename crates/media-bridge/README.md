@@ -11,7 +11,13 @@ It handles single NAL units, STAP-A and FU-A, with Annex B output by default
 and optional length-prefixed output. It expects ordered payloads supplied by a
 frame-aware receive buffer. The Opus depacketizer is compiled in `src/opus.rs`,
 with two upstream tests. It passes compressed payload bytes through without
-decoding them. Receive buffering and server integration are not implemented yet.
+decoding them.
+
+`src/buffer_rx.rs` implements receive-packet insertion: ordering by extended
+sequence number, duplicate rejection, processed-cutoff filtering and the upstream
+4,096-packet limit. It records codec boundary flags but does not yet detect frame
+candidates or emit frames. The processed cutoff will be advanced by future frame
+extraction. Waiting, recovery and server integration are not implemented yet.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence
