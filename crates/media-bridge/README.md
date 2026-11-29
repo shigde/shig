@@ -17,8 +17,11 @@ decoding them.
 sequence number, duplicate rejection, processed-cutoff filtering and the upstream
 4,096-packet limit. `frame_candidates()` identifies contiguous packet ranges using
 codec boundary flags and media time. It does not consume packets or emit frames.
-The processed cutoff will be advanced by future frame
-extraction. Waiting, recovery and server integration are not implemented yet.
+`pop()` assembles the oldest eligible candidate and advances the processed cutoff.
+It waits across sequence gaps until `hold_back` candidates are available, then
+marks the next output non-contiguous. Later candidate boundaries are retained
+after consumption. Timeouts, recovery deadlines and server integration are not
+implemented yet.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence

@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, ops::RangeInclusive, sync::Arc, time::Instant};
 
-use crate::{Depacketizer, MediaTime, RtpMeta, SeqNo};
+use crate::{CodecExtra, Depacketized, Depacketizer, MediaTime, PacketError, RtpMeta, SeqNo};
 
 // Match the upstream bound, including incomplete frames.
 const MAX_BUFFERED_PACKETS: usize = 4096;
@@ -10,8 +10,6 @@ const MAX_BUFFERED_PACKETS: usize = 4096;
 #[derive(Debug)]
 struct Entry {
     meta: RtpMeta,
-    // Retained for frame assembly in the next implementation step.
-    #[allow(dead_code)]
     data: Arc<[u8]>,
     head: bool,
     tail: bool,
@@ -38,8 +36,8 @@ pub struct FrameCandidate {
 
 /// Receives and orders RTP payloads for one stream using one codec depacketizer.
 ///
-/// Implements packet insertion and candidate detection. Frame output and
-/// waiting/recovery behavior will be added separately. Supply already extended
+/// Implements insertion, candidate detection and frame-count-based output.
+/// Timeouts and recovery deadlines are not implemented yet. Supply already extended
 /// sequence numbers and timestamps from a single stream and clock domain.
 #[derive(Debug)]
 pub struct DepacketizingBuffer<D: Depacketizer> {
@@ -48,15 +46,15 @@ pub struct DepacketizingBuffer<D: Depacketizer> {
     queue: VecDeque<Entry>,
     candidates: Vec<FrameCandidate>,
     candidates_dirty: bool,
-    // Frame extraction will advance this cutoff when output is implemented.
     last_processed: Option<SeqNo>,
 }
 
 impl<D: Depacketizer> DepacketizingBuffer<D> {
-    /// Creates a buffer with packet insertion and candidate detection.
+    /// Creates a buffer with frame-count-based waiting.
     ///
     /// As upstream, `hold_back == 0` allows packets at or before the processed
-    /// cutoff. Frame-count waiting is not implemented in this step.
+    /// cutoff. A candidate following a gap waits until at least `hold_back`
+    /// candidates are available. A contiguous candidate is emitted immediately.
     pub fn new(depack: D, hold_back: usize) -> Self {
         Self {
             depack,
@@ -167,6 +165,71 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         }
 
         &self.candidates
+    }
+
+    /// Assembles and consumes the oldest eligible candidate.
+    ///
+    /// Returns `None` if no candidate exists or a sequence gap is still being
+    /// held back. At the frame-count threshold, preceding incomplete packets
+    /// are discarded and output is marked non-contiguous. The first candidate
+    /// is considered contiguous, matching upstream's initial-output behavior.
+    ///
+    /// A depacketization error consumes the failed range and advances the
+    /// processed cutoff, matching upstream. Timestamp-delimited candidates
+    /// without a tail are eligible in this count-only mode; timeout/recovery
+    /// modes will apply their own policy in a later step.
+    pub fn pop(&mut self) -> Option<Result<Depacketized, PacketError>> {
+        let candidate = self.frame_candidates().first()?.clone();
+        let first_seq = *candidate.sequence_range.start();
+        let last_seq = *candidate.sequence_range.end();
+        let contiguous = self
+            .last_processed
+            .is_none_or(|last| last.0.checked_add(1) == Some(first_seq.0));
+        if !contiguous && self.candidates.len() < self.hold_back {
+            return None;
+        }
+
+        let start = self
+            .queue
+            .binary_search_by_key(&first_seq, |entry| entry.meta.seq_no)
+            .expect("candidate starts in queue");
+        let stop = self
+            .queue
+            .binary_search_by_key(&last_seq, |entry| entry.meta.seq_no)
+            .expect("candidate ends in queue");
+        let payload_size = self
+            .queue
+            .range(start..=stop)
+            .map(|entry| entry.data.len())
+            .sum();
+        let mut data = self
+            .depack
+            .out_size_hint(payload_size)
+            .map(Vec::with_capacity)
+            .unwrap_or_default();
+        let mut codec_extra = CodecExtra::None;
+        let mut meta = Vec::with_capacity(stop - start + 1);
+        let result = (|| {
+            for entry in self.queue.range(start..=stop) {
+                self.depack
+                    .depacketize(&entry.data, &mut data, &mut codec_extra)?;
+                meta.push(entry.meta.clone());
+            }
+            Ok(Depacketized {
+                time: candidate.time,
+                contiguous,
+                meta,
+                data,
+                codec_extra,
+            })
+        })();
+
+        // Ranges use sequence numbers, so later candidates remain valid without
+        // shifting queue indices or rebuilding their boundaries.
+        self.queue.drain(..=stop);
+        self.candidates.remove(0);
+        self.last_processed = Some(last_seq);
+        Some(result)
     }
 }
 
@@ -383,5 +446,119 @@ mod tests {
             buffer.push(video_meta(seq, 93_000, false), vec![0x7c, 0x05, 3]);
         }
         assert!(buffer.frame_candidates().is_empty());
+    }
+
+    #[test]
+    fn pop_reconstructs_fragmented_idr_with_metadata() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(102, 90_000, true), vec![0x7c, 0x45, 3]);
+        buffer.push(video_meta(100, 90_000, false), vec![0x7c, 0x85, 1]);
+        assert!(buffer.pop().is_none());
+        buffer.push(video_meta(101, 90_000, false), vec![0x7c, 0x05, 2]);
+        let frame = buffer.pop().unwrap().unwrap();
+        assert_eq!(frame.data, [0, 0, 0, 1, 0x65, 1, 2, 3]);
+        assert_eq!(
+            frame
+                .meta
+                .iter()
+                .map(|meta| meta.seq_no.0)
+                .collect::<Vec<_>>(),
+            [100, 101, 102]
+        );
+        assert_eq!(frame.time.ticks, 90_000);
+        assert_eq!(
+            frame.codec_extra,
+            CodecExtra::H264(crate::H264CodecExtra { is_keyframe: true })
+        );
+        assert!(frame.contiguous);
+        assert!(buffer.queue.is_empty());
+        assert!(buffer.pop().is_none());
+    }
+
+    #[test]
+    fn pop_keeps_later_candidates_and_rejects_processed_packets() {
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 3);
+        for seq in [100, 101, 102] {
+            buffer.push(meta(seq), vec![seq as u8]);
+        }
+        for seq in [100, 101, 102] {
+            let frame = buffer.pop().unwrap().unwrap();
+            assert_eq!(frame.data, [seq as u8]);
+            assert!(frame.contiguous);
+            assert!(!buffer.candidates_dirty);
+            buffer.push(meta(seq), vec![0]);
+        }
+        assert!(buffer.pop().is_none());
+    }
+
+    #[test]
+    fn pop_waits_for_gap_then_emits_oldest_at_hold_back_threshold() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, true), vec![0x61, 1]);
+        buffer.pop().unwrap().unwrap();
+        // Frame B starts at 101, but its remaining fragments are missing.
+        buffer.push(video_meta(101, 93_000, false), vec![0x7c, 0x81, 2]);
+        for (seq, ticks) in [(104, 96_000), (105, 99_000)] {
+            buffer.push(video_meta(seq, ticks, true), vec![0x61, 3]);
+            assert!(buffer.pop().is_none());
+        }
+        buffer.push(video_meta(106, 102_000, true), vec![0x61, 4]);
+        let frame = buffer.pop().unwrap().unwrap();
+        assert_eq!(frame.meta[0].seq_no, SeqNo(104));
+        assert!(!frame.contiguous);
+        assert_eq!(sequences(&buffer), [105, 106]);
+        assert!(buffer.pop().unwrap().unwrap().contiguous);
+    }
+
+    #[test]
+    fn late_missing_frame_restores_contiguous_output_before_threshold() {
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 3);
+        buffer.push(meta(100), vec![1]);
+        buffer.pop().unwrap().unwrap();
+        buffer.push(meta(102), vec![3]);
+        assert!(buffer.pop().is_none());
+        buffer.push(meta(101), vec![2]);
+        assert_eq!(buffer.pop().unwrap().unwrap().data, [2]);
+        let next = buffer.pop().unwrap().unwrap();
+        assert_eq!(next.data, [3]);
+        assert!(next.contiguous);
+    }
+
+    #[test]
+    fn pop_consumes_bad_candidate_and_advances_to_next() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, true), vec![0xff, 0]);
+        buffer.push(video_meta(101, 93_000, true), vec![0x61, 7]);
+        assert!(matches!(
+            buffer.pop(),
+            Some(Err(PacketError::NaluTypeIsNotHandled(31)))
+        ));
+        let next = buffer.pop().unwrap().unwrap();
+        assert_eq!(next.data, [0, 0, 0, 1, 0x61, 7]);
+        assert!(buffer.queue.is_empty());
+    }
+
+    #[test]
+    fn count_mode_emits_timestamp_delimited_candidate_without_marker() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, false), vec![0x61, 1]);
+        buffer.push(video_meta(101, 93_000, true), vec![0x61, 2]);
+        let first = buffer.pop().unwrap().unwrap();
+        assert_eq!(first.meta[0].seq_no, SeqNo(100));
+        assert_eq!(first.data, [0, 0, 0, 1, 0x61, 1]);
+        assert_eq!(buffer.pop().unwrap().unwrap().meta[0].seq_no, SeqNo(101));
+    }
+
+    #[test]
+    fn zero_hold_back_emits_gap_and_older_packet_without_waiting() {
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 0);
+        buffer.push(meta(100), vec![1]);
+        assert!(buffer.pop().unwrap().unwrap().contiguous);
+        buffer.push(meta(102), vec![3]);
+        assert!(!buffer.pop().unwrap().unwrap().contiguous);
+        buffer.push(meta(101), vec![2]);
+        let older = buffer.pop().unwrap().unwrap();
+        assert_eq!(older.data, [2]);
+        assert!(!older.contiguous);
     }
 }

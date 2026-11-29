@@ -41,8 +41,9 @@ containers. Values belong to one RTP stream; audio and video timestamps are not
 automatically synchronized or directly comparable across streams.
 
 These input/output types are available in `src/frame.rs`. Packet insertion is
-implemented in `src/buffer_rx.rs`; frame extraction, waiting/recovery and server
-integration are not implemented yet. The RTP header and sender report
+implemented in `src/buffer_rx.rs`, together with candidate detection and
+frame-count-based extraction. Timeout/recovery deadlines and server integration
+are not implemented yet. The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
 ## Detecting frame candidates: `frame_candidates()`
@@ -66,7 +67,44 @@ media time can also delimit the preceding candidate without a tail.
 rebuilt lazily after insertion changes the queue, including overflow eviction.
 Inspection does not consume packets or change the processed cutoff. A candidate
 describes packet boundaries; it does not prove codec validity or output readiness.
-Frame extraction and timeout/recovery decisions are still separate future steps.
+`pop()` handles frame extraction separately. Timeout/recovery deadlines are not
+implemented yet.
+
+## Emitting frames: `pop()`
+
+`pop()` returns `Option<Result<Depacketized, PacketError>>`:
+
+| Return value | Meaning |
+|---|---|
+| `None` | No candidate is available, or output is waiting across a sequence gap. |
+| `Some(Ok(frame))` | The oldest eligible candidate was assembled and consumed. |
+| `Some(Err(error))` | Depacketization failed; the failed candidate was consumed. |
+
+A candidate directly following the processed sequence number is emitted without
+frame-count waiting. If there is a gap, the buffer waits until at least
+`hold_back` candidates are available. It then emits the oldest candidate with
+`contiguous = false`, discarding preceding incomplete packets. Initial output
+is considered contiguous, matching upstream behavior.
+
+```text
+hold_back = 3
+
+Frame A emitted → B incomplete → C ready → wait
+                              → D ready → wait
+                              → E ready → emit C, contiguous = false
+```
+
+Payloads are passed to the codec depacketizer in sequence order. The result
+contains compressed bytes, media time, packet metadata and codec metadata.
+Consumed packets are removed, the processed cutoff advances, and later candidate
+boundaries are retained without a full rescan. A depacketization error also
+advances the cutoff; the following output flag describes packet-sequence
+continuity, not decoder recovery or successful decoding of the previous frame.
+
+`hold_back = 0` disables frame-count waiting and permits older packets. In the
+current count-only mode, timestamp-delimited candidates without a tail are also
+eligible. This does not guarantee that their encoded content is valid. No
+timeout, NACK request or external recovery deadline is implemented by `pop()` yet.
 
 ## Receiving packets: `push()`
 
