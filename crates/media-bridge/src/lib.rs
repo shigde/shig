@@ -3,8 +3,8 @@
 //! This crate is the destination for the selected str0m packet-processing
 //! implementations, adapted to Shig's RTP types without a str0m dependency.
 //! H.264 and Opus payload depacketizers are available independently of str0m.
-//! Receive buffering and frame-count-based output are available. Timeout/recovery
-//! deadlines and server integration are not implemented yet.
+//! Receive buffering, frame-count-based output and timeout-based output are
+//! available. External recovery deadlines and server integration are not implemented yet.
 
 mod buffer_rx;
 mod error;

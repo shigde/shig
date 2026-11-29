@@ -20,8 +20,10 @@ codec boundary flags and media time. It does not consume packets or emit frames.
 `pop()` assembles the oldest eligible candidate and advances the processed cutoff.
 It waits across sequence gaps until `hold_back` candidates are available, then
 marks the next output non-contiguous. Later candidate boundaries are retained
-after consumption. Timeouts, recovery deadlines and server integration are not
-implemented yet.
+after consumption. `pop_with_timeout(now, timeout)` also expires incomplete frames
+and bounds waiting across gaps. `poll_timeout(timeout)` provides the next wakeup
+deadline without spawning a timer. External recovery deadlines and server
+integration are not implemented yet. No timeout value is selected by the crate.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence

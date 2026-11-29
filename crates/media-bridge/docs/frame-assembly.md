@@ -42,7 +42,7 @@ automatically synchronized or directly comparable across streams.
 
 These input/output types are available in `src/frame.rs`. Packet insertion is
 implemented in `src/buffer_rx.rs`, together with candidate detection and
-frame-count-based extraction. Timeout/recovery deadlines and server integration
+frame-count-based and timeout-based extraction. External recovery deadlines and server integration
 are not implemented yet. The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
@@ -67,8 +67,8 @@ media time can also delimit the preceding candidate without a tail.
 rebuilt lazily after insertion changes the queue, including overflow eviction.
 Inspection does not consume packets or change the processed cutoff. A candidate
 describes packet boundaries; it does not prove codec validity or output readiness.
-`pop()` handles frame extraction separately. Timeout/recovery deadlines are not
-implemented yet.
+`pop()` and `pop_with_timeout()` handle frame extraction separately. External
+recovery deadlines are not implemented yet.
 
 ## Emitting frames: `pop()`
 
@@ -104,7 +104,37 @@ continuity, not decoder recovery or successful decoding of the previous frame.
 `hold_back = 0` disables frame-count waiting and permits older packets. In the
 current count-only mode, timestamp-delimited candidates without a tail are also
 eligible. This does not guarantee that their encoded content is valid. No
-timeout, NACK request or external recovery deadline is implemented by `pop()` yet.
+timeout is applied by `pop()`. NACK requests and external recovery deadlines are
+not implemented yet.
+
+## Timeout-based output: `pop_with_timeout()`
+
+`pop_with_timeout(now, timeout)` adds time-based waiting without changing the
+count-only `pop()` API. The caller supplies the current monotonic time and a
+duration; MediaBridge does not choose a default timeout or start a background timer.
+
+| Situation | Timeout-mode behavior |
+|---|---|
+| Oldest frame is incomplete | Wait from its earliest retained packet arrival; discard it when its age reaches the timeout. |
+| Candidate has no codec tail and was delimited only by a timestamp change | Wait until timeout, then discard it rather than emit it. |
+| Complete candidate follows a gap | Emit when its own timeout or the `hold_back` candidate threshold is reached. |
+| Complete candidate follows the previous output without a gap | Emit immediately. |
+| Missing packets arrive before expiration | Re-evaluate the candidate; a completed contiguous frame can be emitted immediately. |
+
+Expiration advances the processed cutoff and marks the next output
+non-contiguous, even if its sequence number directly follows the discarded range.
+Later frames retain their own arrival times and deadlines. A single call can
+discard expired ranges and continue to the next candidate. At positive
+`hold_back`, packets at or before the cutoff are rejected if they arrive later.
+
+The caller should use `poll_timeout(timeout)` to schedule the next wakeup and
+invoke `pop_with_timeout` again when it wakes or receives new packets. Without
+these calls, no automatic expiration occurs. A past deadline means processing
+is due now. Deadline arithmetic uses checked operations; an unrepresentable
+deadline returns `None`.
+
+These rules follow the copied str0m timeout path. The separate external
+recovery-deadline mode, including RTT/NACK-dependent policy, is not implemented yet.
 
 ## Receiving packets: `push()`
 

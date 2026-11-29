@@ -1,6 +1,11 @@
 // Adapted from str0m 0.26.0, src/packet/buffer_rx.rs. See UPSTREAM.md and LICENSE files.
 
-use std::{collections::VecDeque, ops::RangeInclusive, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    ops::RangeInclusive,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{CodecExtra, Depacketized, Depacketizer, MediaTime, PacketError, RtpMeta, SeqNo};
 
@@ -36,8 +41,8 @@ pub struct FrameCandidate {
 
 /// Receives and orders RTP payloads for one stream using one codec depacketizer.
 ///
-/// Implements insertion, candidate detection and frame-count-based output.
-/// Timeouts and recovery deadlines are not implemented yet. Supply already extended
+/// Implements insertion, candidate detection and count- or timeout-based output.
+/// External recovery deadlines are not implemented yet. Supply already extended
 /// sequence numbers and timestamps from a single stream and clock domain.
 #[derive(Debug)]
 pub struct DepacketizingBuffer<D: Depacketizer> {
@@ -47,6 +52,7 @@ pub struct DepacketizingBuffer<D: Depacketizer> {
     candidates: Vec<FrameCandidate>,
     candidates_dirty: bool,
     last_processed: Option<SeqNo>,
+    last_expired: bool,
 }
 
 impl<D: Depacketizer> DepacketizingBuffer<D> {
@@ -63,6 +69,7 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
             candidates: Vec::new(),
             candidates_dirty: false,
             last_processed: None,
+            last_expired: false,
         }
     }
 
@@ -179,13 +186,122 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
     /// without a tail are eligible in this count-only mode; timeout/recovery
     /// modes will apply their own policy in a later step.
     pub fn pop(&mut self) -> Option<Result<Depacketized, PacketError>> {
+        self.pop_inner(None)
+    }
+
+    /// Attempts output with a timeout measured from each frame's earliest packet.
+    ///
+    /// Incomplete frames and candidates without a codec tail must expire before
+    /// later frames can proceed. A complete candidate following a gap becomes
+    /// eligible when either its timeout or the frame-count threshold is reached.
+    /// Call again on new packets or at `poll_timeout(timeout)`; no timer is spawned.
+    pub fn pop_with_timeout(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<Result<Depacketized, PacketError>> {
+        self.pop_inner(Some((now, timeout)))
+    }
+
+    /// Returns the next waiting deadline, or `None` when no timed wait is needed.
+    ///
+    /// A past deadline means the caller should invoke `pop_with_timeout` now.
+    /// Overflowing `Instant` arithmetic returns `None`, matching upstream.
+    pub fn poll_timeout(&mut self, timeout: Duration) -> Option<Instant> {
+        self.frame_candidates();
+        if let Some((_, received)) = self.first_incomplete_frame() {
+            return received.checked_add(timeout);
+        }
+        let candidate = self.candidates.first()?;
+        let contiguous = self.follows_last(*candidate.sequence_range.start());
+        if !candidate.has_tail || (!contiguous && self.candidates.len() < self.hold_back) {
+            return candidate.first_received.checked_add(timeout);
+        }
+        None
+    }
+
+    fn first_incomplete_frame(&self) -> Option<(usize, Instant)> {
+        let next_complete = self
+            .candidates
+            .first()
+            .map_or(self.queue.len(), |candidate| {
+                self.queue
+                    .binary_search_by_key(candidate.sequence_range.start(), |entry| {
+                        entry.meta.seq_no
+                    })
+                    .expect("candidate starts in queue")
+            });
+        if next_complete == 0 {
+            return None;
+        }
+        let time = self.queue.front()?.meta.time;
+        let end = (1..next_complete)
+            .find(|&index| self.queue[index].meta.time != time)
+            .unwrap_or(next_complete);
+        let received = self
+            .queue
+            .range(..end)
+            .map(|entry| entry.meta.received)
+            .min()?;
+        Some((end, received))
+    }
+
+    fn follows_last(&self, first: SeqNo) -> bool {
+        !self.last_expired
+            && self
+                .last_processed
+                .is_none_or(|last| last.0.checked_add(1) == Some(first.0))
+    }
+
+    fn discard_expired(&mut self, end: usize) {
+        self.last_processed = Some(self.queue[end - 1].meta.seq_no);
+        self.last_expired = true;
+        self.queue.drain(..end);
+        self.candidates_dirty = true;
+    }
+
+    fn pop_inner(
+        &mut self,
+        timing: Option<(Instant, Duration)>,
+    ) -> Option<Result<Depacketized, PacketError>> {
+        if let Some((now, timeout)) = timing {
+            loop {
+                self.frame_candidates();
+                let incomplete = self.first_incomplete_frame().or_else(|| {
+                    let candidate = self.candidates.first()?;
+                    if candidate.has_tail {
+                        return None;
+                    }
+                    let stop = self
+                        .queue
+                        .binary_search_by_key(candidate.sequence_range.end(), |entry| {
+                            entry.meta.seq_no
+                        })
+                        .expect("candidate ends in queue");
+                    Some((stop + 1, candidate.first_received))
+                });
+                let Some((end, received)) = incomplete else {
+                    break;
+                };
+                if !now
+                    .checked_duration_since(received)
+                    .is_some_and(|age| age >= timeout)
+                {
+                    return None;
+                }
+                self.discard_expired(end);
+            }
+        }
+
         let candidate = self.frame_candidates().first()?.clone();
         let first_seq = *candidate.sequence_range.start();
         let last_seq = *candidate.sequence_range.end();
-        let contiguous = self
-            .last_processed
-            .is_none_or(|last| last.0.checked_add(1) == Some(first_seq.0));
-        if !contiguous && self.candidates.len() < self.hold_back {
+        let contiguous = self.follows_last(first_seq);
+        let timed_out = timing.is_some_and(|(now, timeout)| {
+            now.checked_duration_since(candidate.first_received)
+                .is_some_and(|age| age >= timeout)
+        });
+        if !contiguous && self.candidates.len() < self.hold_back && !timed_out {
             return None;
         }
 
@@ -229,6 +345,7 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         self.queue.drain(..=stop);
         self.candidates.remove(0);
         self.last_processed = Some(last_seq);
+        self.last_expired = false;
         Some(result)
     }
 }
@@ -560,5 +677,140 @@ mod tests {
         let older = buffer.pop().unwrap().unwrap();
         assert_eq!(older.data, [2]);
         assert!(!older.contiguous);
+    }
+
+    fn timed_video_meta(seq: u64, ticks: u64, marker: bool, received: Instant) -> RtpMeta {
+        let mut meta = video_meta(seq, ticks, marker);
+        meta.received = received;
+        meta
+    }
+
+    #[test]
+    fn incomplete_frame_expires_at_exact_deadline_without_new_input() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x85, 1],
+        );
+        assert_eq!(buffer.poll_timeout(timeout), Some(base + timeout));
+        assert!(buffer
+            .pop_with_timeout(base + Duration::from_millis(99), timeout)
+            .is_none());
+        assert_eq!(sequences(&buffer), [100]);
+        assert!(buffer.pop_with_timeout(base + timeout, timeout).is_none());
+        assert!(buffer.queue.is_empty());
+        assert_eq!(buffer.poll_timeout(timeout), None);
+        buffer.push(
+            timed_video_meta(100, 90_000, true, base + timeout),
+            vec![0x65, 2],
+        );
+        assert!(buffer.queue.is_empty());
+    }
+
+    #[test]
+    fn late_fragment_before_timeout_completes_frame_without_discontinuity() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x85, 1],
+        );
+        buffer.push(
+            timed_video_meta(102, 90_000, true, base),
+            vec![0x7c, 0x45, 3],
+        );
+        assert!(buffer.pop_with_timeout(base, timeout).is_none());
+        buffer.push(
+            timed_video_meta(101, 90_000, false, base + Duration::from_millis(99)),
+            vec![0x7c, 0x05, 2],
+        );
+        assert_eq!(buffer.poll_timeout(timeout), None);
+        let output = buffer
+            .pop_with_timeout(base + Duration::from_millis(99), timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.data, [0, 0, 0, 1, 0x65, 1, 2, 3]);
+        assert!(output.contiguous);
+    }
+
+    #[test]
+    fn markerless_frame_expires_instead_of_using_timestamp_fallback_in_timed_mode() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(timed_video_meta(100, 90_000, false, base), vec![0x61, 1]);
+        buffer.push(timed_video_meta(101, 93_000, true, base), vec![0x65, 2]);
+        assert!(buffer.pop_with_timeout(base, timeout).is_none());
+        assert_eq!(buffer.poll_timeout(timeout), Some(base + timeout));
+        let output = buffer
+            .pop_with_timeout(base + timeout, timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.meta[0].seq_no, SeqNo(101));
+        assert!(!output.contiguous);
+        assert!(buffer.queue.is_empty());
+    }
+
+    #[test]
+    fn complete_frame_after_gap_can_progress_on_timeout_below_hold_back() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 3);
+        let mut first = meta(100);
+        first.received = base;
+        buffer.push(first, vec![1]);
+        buffer.pop_with_timeout(base, timeout).unwrap().unwrap();
+        let mut next = meta(102);
+        next.received = base;
+        buffer.push(next, vec![3]);
+        assert!(buffer.pop_with_timeout(base, timeout).is_none());
+        assert_eq!(buffer.poll_timeout(timeout), Some(base + timeout));
+        assert!(
+            !buffer
+                .pop_with_timeout(base + timeout, timeout)
+                .unwrap()
+                .unwrap()
+                .contiguous
+        );
+    }
+
+    #[test]
+    fn expired_frame_does_not_expire_younger_frame_or_restart_its_clock() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let later = base + Duration::from_millis(50);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x81, 1],
+        );
+        buffer.push(timed_video_meta(103, 93_000, true, later), vec![0x65, 2]);
+        assert!(buffer.pop_with_timeout(base + timeout, timeout).is_none());
+        assert_eq!(sequences(&buffer), [103]);
+        assert_eq!(buffer.poll_timeout(timeout), Some(later + timeout));
+        let output = buffer
+            .pop_with_timeout(later + timeout, timeout)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.meta[0].seq_no, SeqNo(103));
+        assert!(!output.contiguous);
+    }
+
+    #[test]
+    fn incomplete_frames_wait_for_time_even_when_hold_back_is_reached() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 1);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x81, 1],
+        );
+        buffer.push(timed_video_meta(103, 93_000, true, base), vec![0x65, 2]);
+        assert!(buffer.pop_with_timeout(base, timeout).is_none());
+        assert_eq!(sequences(&buffer), [100, 103]);
+        assert!(buffer.pop_with_timeout(base + timeout, timeout).is_some());
     }
 }
