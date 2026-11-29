@@ -7,14 +7,15 @@ use crate::CodecExtra;
 /// An RTP sequence number extended beyond the 16-bit wire counter.
 ///
 /// The caller must supply an already extended value. This type does not detect
-/// counter wraparound. Values are meaningful within one RTP stream only.
+/// counter wraparound; use [`crate::RtpCounterExtender`] when starting from wire
+/// counters. Values are meaningful within one RTP stream only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeqNo(pub u64);
 
 /// Media time in extended RTP clock ticks, with the negotiated clock rate.
 ///
 /// This is not local arrival time or a shared audio/video wall clock. The caller
-/// must extend the RTP timestamp before constructing this value. Comparing ticks
+/// can use [`crate::RtpCounterExtender`] to extend the RTP timestamp. Comparing ticks
 /// is meaningful only within the same stream and clock domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaTime {
@@ -38,7 +39,8 @@ pub struct RtpMeta {
     /// Latest sender report for this stream, if available.
     ///
     /// Shared rather than copied for every RTP packet. Its raw RTP/NTP mapping
-    /// is retained; no audio/video synchronization is performed by this type.
+    /// is retained; [`crate::SenderClock`] can correlate it separately. This
+    /// metadata container performs no audio/video synchronization itself.
     pub last_sender_info: Option<Arc<rtcp::sender_report::SenderReport>>,
 }
 

@@ -8,16 +8,22 @@
 //! and RTT/NACK-based deadline calculation are not implemented yet.
 
 mod buffer_rx;
+mod counter;
 mod error;
 mod frame;
 mod h264;
 mod opus;
+mod playback_clock;
+mod sender_clock;
 
 pub use buffer_rx::{DepacketizingBuffer, FrameCandidate};
+pub use counter::RtpCounterExtender;
 pub use error::PacketError;
 pub use frame::{Depacketized, MediaTime, RtpMeta, SeqNo};
 pub use h264::{H264CodecExtra, H264Depacketizer};
 pub use opus::OpusDepacketizer;
+pub use playback_clock::{MappedTime, PlaybackClock};
+pub use sender_clock::{SenderClock, SenderTime};
 
 /// Codec-specific metadata collected for one assembled output frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

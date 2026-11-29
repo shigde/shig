@@ -30,8 +30,20 @@ selected by the crate.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence
-numbers and RTP timestamps must be supplied by the caller; clock synchronization
-and counter extension are not implemented yet.
+numbers and RTP timestamps must be supplied by the caller. `RtpCounterExtender`
+in `src/counter.rs` provides this extension for one stream with a fixed clock
+rate, using str0m's nearest-cycle helpers. Late packets do not move its reference
+state backwards.
+
+`SenderClock` in `src/sender_clock.rs` maps a stream's extended RTP time to
+sender-clock microseconds using RTCP Sender Reports. Audio/video correlation
+requires a common sender clock. It returns no mapping before a valid report.
+`PlaybackClock` in `src/playback_clock.rs` maps a fixed set of related streams to
+one nonnegative timeline. Startup is anchored to each stream's first packet
+arrival, then follows RTP deltas. Once every configured stream has media and a
+valid sender report, it switches to their common sender clock without rewinding
+output. Forward steps exceeding 20 ms are deferred until a caller-provided group
+boundary. It returns transition flags; group handling remains the caller's task.
 
 Original str0m files, including their embedded tests, remain unchanged in
 `upstream/str0m/src/packet/` as review material. See [UPSTREAM.md](UPSTREAM.md)
@@ -48,3 +60,7 @@ Reference commit: `b214e10ce22a64b1190c2a089e57a8e67513dae9`.
 The upstream MIT license and the Apache-2.0 license accompanying its packet module
 are preserved here. When importing code, record the source commit and file paths
 and retain any additional file-specific copyright or attribution notices.
+
+The playback-clock adaptation is from `moq-dev/moq` (`moq-webrtc` 0.3.12).
+Its MIT and Apache-2.0 notices are retained in `licenses/moq/`; see `UPSTREAM.md`
+for the source commit and adaptation details.

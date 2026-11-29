@@ -36,8 +36,8 @@ An assembled frame containing compressed media bytes and metadata.
 
 `SeqNo(pub u64)` holds an already extended sequence number. `MediaTime` holds
 `ticks: u64` (an already extended RTP timestamp) and `clock_rate: NonZeroU32`
-(the negotiated ticks per second). Counter extension is not implemented by these
-containers. Values belong to one RTP stream; audio and video timestamps are not
+(the negotiated ticks per second). Counter extension is provided separately by
+`RtpCounterExtender`. Values belong to one RTP stream; audio and video timestamps are not
 automatically synchronized or directly comparable across streams.
 
 These input/output types are available in `src/frame.rs`. Packet insertion is
@@ -338,3 +338,123 @@ OUTPUT: ONE COMPRESSED FRAME
 ────────────────────────────────────────────────────────
 [start code][NAL A][start code][NAL B]
 ```
+
+## Extending RTP counters
+
+`RtpCounterExtender::new(clock_rate)` creates counter state for one RTP stream.
+`extend(&header)` returns `Option<(SeqNo, MediaTime)>`, leaving the wire header
+unchanged. The first accepted packet starts with its raw counter values.
+Subsequent packets are assigned to the nearest inferred wraparound cycle.
+
+```text
+Arrival order        Extended sequence number
+65534                65534
+    0                65536
+65535 (late)         65535
+    1                65537
+```
+
+Sequence numbers use a 16-bit wire counter; timestamps use an independent 32-bit
+counter. The state tracks the highest extended value of each, so a late packet
+receives its older value without moving the reference backwards. Packets of the
+same frame retain the same media time. The configured clock rate is retained in
+`MediaTime`; extending counters does not synchronize audio and video clocks.
+
+The caller uses these values when constructing `RtpMeta` and then calls `push()`.
+Keep one extender per SSRC and create a fresh instance on restart or clock-rate
+change. Normalize retransmissions to the original media stream before extension.
+This component is not SRTP's rollover state and performs no decryption.
+
+Nearest-cycle inference requires displacement below half a counter's range;
+long pauses, multiple unseen wraps and restarts cannot be inferred reliably.
+If a late packet would belong before the initial unsigned epoch (for example,
+sequence 65535 after initialization at 0), `extend()` returns `None` without
+changing state. The same applies to an unrepresentable next epoch. Callers must
+handle that rejection rather than treating the raw helper's wrapped `u64` value
+as a new maximum.
+
+## Correlating RTP time with sender time
+
+Audio and video have independent RTP origins and clock rates. Their raw RTP
+values cannot be compared directly. An RTCP Sender Report supplies a pair:
+
+```text
+This stream's RTP timestamp ↔ sender's NTP timestamp
+```
+
+`SenderClock::new(ssrc, clock_rate)` creates one correlation state per stream.
+`observe(&report, reference_media_time)` selects the report's RTP cycle using a
+nearby extended packet time. `map(media_time)` applies:
+
+```text
+sender time = report's NTP time
+            + (frame's extended RTP ticks − report's extended RTP ticks)
+              / negotiated clock rate
+```
+
+| Stream | RTP value at sender time 100 s | RTP value 0.5 s later | Mapped sender time |
+|---|---|---|---|
+| Audio, 48 kHz | 123456 | 147456 | 100.5 s |
+| Video, 90 kHz | 987654321 | 987699321 | 100.5 s |
+
+`SenderTime` contains signed microseconds within the sender's current NTP era.
+The signed representation supports media preceding a report. Conversion uses
+integer arithmetic, including NTP's fractional seconds. No local arrival time
+is substituted into this mapping.
+
+The report must belong to the configured SSRC and the reference must use the
+configured rate. Zero-NTP, stale/duplicate and exactly half-cycle-ambiguous
+reports are ignored. The RTP reference must be less than half a timestamp cycle
+away from the report. A fresh clock is required on restart, clock discontinuity
+or NTP-era change. Reports from distinct streams are comparable only if their
+senders use a common clock.
+
+Before the first accepted report, `map()` returns `None`. A newer report may
+change the correlation; this component does not clamp or smooth the result.
+Choosing a shared playback origin and startup/transition behavior is handled by
+`PlaybackClock`, described below. Sender-clock drift estimation is not implemented.
+The server pipeline is not connected to these components yet.
+
+## Shared playback timeline
+
+`PlaybackClock::new(streams)` configures related SSRCs and their clock rates.
+It adapts the timeline logic from MoQ's WebRTC ingest clock. `observe()` accepts
+sender reports through `SenderClock`. `map()` receives an SSRC, the frame's
+earliest packet arrival, extended media time and an `opens_group` flag.
+
+| Stage | Time reference |
+|---|---|
+| Startup without all sender reports | The first frame establishes the session origin. Each track's first packet arrival establishes its offset relative to that origin. |
+| Later frames before sender-clock transition | Advance according to that track's RTP-time deltas; later arrival jitter does not move its anchor. |
+| Every configured track has media and a valid report | Select one sender-clock epoch so no track needs to rewind its previous output. |
+| Sender-clock playback | Use RTCP-derived sender time relative to the common epoch, clamped against prior output. |
+
+A track first processed later may have arrived earlier than the session origin.
+The signed arrival offset preserves that lead; negative playback values are
+clamped to zero. Sender reports can subsequently correct the approximate
+arrival-based alignment. All participating senders must use a common clock.
+
+### Timeline steps and group boundaries
+
+A correction that moves a track more than 20 ms ahead of where its previous
+output would naturally continue is treated as a step, following the source code.
+
+| `opens_group` | Result when a large forward correction is needed |
+|---|---|
+| `false` | Continue the existing track timeline; return `deferred = true`. |
+| `true` | Apply the corrected timestamp; return `stepped = true`. |
+
+`MappedTime` contains `timestamp_us`, `stepped` and `deferred`. These are only
+values and signals: MediaBridge does not open, close or force-close MoQ groups.
+The caller must supply a valid boundary (for example, a video keyframe) and
+handle any required discontinuity. Small corrections apply without a step flag.
+Backward corrections and reordered inputs cannot rewind output; the timestamp
+is at least the previous value plus one microsecond, saturating at `u64::MAX`.
+The clock does not decide whether such frames should be admitted or dropped.
+
+The configured stream set is fixed. An inactive track without media/reports
+keeps the session on arrival-based timing; a single track also stays on that
+rebased RTP timeline because there is no cross-track alignment to correct.
+Unknown SSRCs, clock-rate mismatches and unrepresentable media times return
+`None` without changing state. Use a fresh clock for a changed stream set or
+restarted clock domain. Server integration remains a separate step.
