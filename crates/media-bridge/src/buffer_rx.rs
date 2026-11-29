@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -39,10 +39,35 @@ pub struct FrameCandidate {
     pub has_tail: bool,
 }
 
+#[derive(Clone, Copy)]
+enum WaitPolicy {
+    Count,
+    Timeout {
+        now: Instant,
+        timeout: Duration,
+    },
+    Recovery {
+        now: Instant,
+        deadline: Option<Instant>,
+    },
+}
+
+impl WaitPolicy {
+    fn allows_progress(self, received: Instant) -> bool {
+        match self {
+            Self::Count => false,
+            Self::Timeout { now, timeout } => now
+                .checked_duration_since(received)
+                .is_some_and(|age| age >= timeout),
+            Self::Recovery { now, deadline } => deadline.is_some_and(|at| now >= at),
+        }
+    }
+}
+
 /// Receives and orders RTP payloads for one stream using one codec depacketizer.
 ///
 /// Implements insertion, candidate detection and count- or timeout-based output.
-/// External recovery deadlines are not implemented yet. Supply already extended
+/// Supports caller-supplied recovery deadlines. Supply already extended
 /// sequence numbers and timestamps from a single stream and clock domain.
 #[derive(Debug)]
 pub struct DepacketizingBuffer<D: Depacketizer> {
@@ -183,10 +208,10 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
     ///
     /// A depacketization error consumes the failed range and advances the
     /// processed cutoff, matching upstream. Timestamp-delimited candidates
-    /// without a tail are eligible in this count-only mode; timeout/recovery
-    /// modes will apply their own policy in a later step.
+    /// without a tail are eligible in this count-only mode; timed modes discard
+    /// them after their waiting deadline.
     pub fn pop(&mut self) -> Option<Result<Depacketized, PacketError>> {
-        self.pop_inner(None)
+        self.pop_inner(WaitPolicy::Count)
     }
 
     /// Attempts output with a timeout measured from each frame's earliest packet.
@@ -200,7 +225,49 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         now: Instant,
         timeout: Duration,
     ) -> Option<Result<Depacketized, PacketError>> {
-        self.pop_inner(Some((now, timeout)))
+        self.pop_inner(WaitPolicy::Timeout { now, timeout })
+    }
+
+    /// Identifies the sequence range preceding the next tail-ended candidate.
+    ///
+    /// The range is half-open and may include received packets; the caller's
+    /// loss/NACK register must identify which packets are actually missing.
+    /// The arrival time belongs to that candidate and can anchor a fallback
+    /// deadline. An empty range can represent recovery after frame expiration.
+    /// This does not send NACKs or calculate RTT-dependent waiting times.
+    pub fn recovery_candidate(&mut self) -> Option<(Range<SeqNo>, Instant)> {
+        self.frame_candidates();
+        let candidate = self
+            .candidates
+            .iter()
+            .find(|candidate| candidate.has_tail)?;
+        let start = *candidate.sequence_range.start();
+        if self.queue.front()?.meta.seq_no == start && self.follows_last(start) {
+            return None;
+        }
+        let first = match self.last_processed {
+            Some(last) => SeqNo(last.0.checked_add(1)?),
+            None => self.queue.front()?.meta.seq_no,
+        };
+        Some((first..start, candidate.first_received))
+    }
+
+    /// Attempts output using an external recovery deadline instead of a timeout.
+    ///
+    /// `None` means recovery is pending, not disabled. Complete contiguous frames
+    /// still emit immediately; gaps can also progress at the frame-count limit,
+    /// as upstream. Incomplete frames must wait for an actual deadline.
+    ///
+    /// After expiration this returns `None` so the caller can recalculate the
+    /// deadline for the next recovery candidate. After any consumed range, query
+    /// `recovery_candidate()` again rather than reusing a previous deadline.
+    /// The caller owns the timer and must wake at the supplied deadline.
+    pub fn pop_with_recovery(
+        &mut self,
+        now: Instant,
+        deadline: Option<Instant>,
+    ) -> Option<Result<Depacketized, PacketError>> {
+        self.pop_inner(WaitPolicy::Recovery { now, deadline })
     }
 
     /// Returns the next waiting deadline, or `None` when no timed wait is needed.
@@ -260,11 +327,8 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         self.candidates_dirty = true;
     }
 
-    fn pop_inner(
-        &mut self,
-        timing: Option<(Instant, Duration)>,
-    ) -> Option<Result<Depacketized, PacketError>> {
-        if let Some((now, timeout)) = timing {
+    fn pop_inner(&mut self, policy: WaitPolicy) -> Option<Result<Depacketized, PacketError>> {
+        if !matches!(policy, WaitPolicy::Count) {
             loop {
                 self.frame_candidates();
                 let incomplete = self.first_incomplete_frame().or_else(|| {
@@ -283,13 +347,14 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
                 let Some((end, received)) = incomplete else {
                     break;
                 };
-                if !now
-                    .checked_duration_since(received)
-                    .is_some_and(|age| age >= timeout)
-                {
+                if !policy.allows_progress(received) {
                     return None;
                 }
                 self.discard_expired(end);
+                if matches!(policy, WaitPolicy::Recovery { .. }) {
+                    // The supplied deadline belongs to this recovery step only.
+                    return None;
+                }
             }
         }
 
@@ -297,10 +362,7 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         let first_seq = *candidate.sequence_range.start();
         let last_seq = *candidate.sequence_range.end();
         let contiguous = self.follows_last(first_seq);
-        let timed_out = timing.is_some_and(|(now, timeout)| {
-            now.checked_duration_since(candidate.first_received)
-                .is_some_and(|age| age >= timeout)
-        });
+        let timed_out = policy.allows_progress(candidate.first_received);
         if !contiguous && self.candidates.len() < self.hold_back && !timed_out {
             return None;
         }
@@ -812,5 +874,134 @@ mod tests {
         assert!(buffer.pop_with_timeout(base, timeout).is_none());
         assert_eq!(sequences(&buffer), [100, 103]);
         assert!(buffer.pop_with_timeout(base + timeout, timeout).is_some());
+    }
+
+    #[test]
+    fn recovery_pending_keeps_incomplete_frame_even_after_long_wait() {
+        let base = Instant::now();
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 1);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x85, 1],
+        );
+        buffer.push(timed_video_meta(103, 93_000, true, base), vec![0x65, 2]);
+        let (range, received) = buffer.recovery_candidate().unwrap();
+        assert_eq!(range, SeqNo(100)..SeqNo(103));
+        assert_eq!(received, base);
+        assert!(buffer
+            .pop_with_recovery(base + Duration::from_secs(60), None)
+            .is_none());
+        assert_eq!(sequences(&buffer), [100, 103]);
+    }
+
+    #[test]
+    fn recovery_deadline_can_be_extended_and_expires_at_exact_time() {
+        let base = Instant::now();
+        let first_deadline = base + Duration::from_millis(100);
+        let extended = base + Duration::from_millis(300);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x85, 1],
+        );
+        assert!(buffer
+            .pop_with_recovery(base, Some(first_deadline))
+            .is_none());
+        assert!(buffer
+            .pop_with_recovery(first_deadline, Some(extended))
+            .is_none());
+        assert_eq!(sequences(&buffer), [100]);
+        assert!(buffer.pop_with_recovery(extended, Some(extended)).is_none());
+        assert!(buffer.queue.is_empty());
+        assert!(buffer.last_expired);
+    }
+
+    #[test]
+    fn recovery_gap_uses_external_deadline_without_local_timeout() {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(80);
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 3);
+        buffer.push(meta(100), vec![1]);
+        buffer.pop().unwrap().unwrap();
+        buffer.push(meta(102), vec![3]);
+        assert_eq!(
+            buffer.recovery_candidate().unwrap().0,
+            SeqNo(101)..SeqNo(102)
+        );
+        assert!(buffer
+            .pop_with_recovery(deadline - Duration::from_millis(1), Some(deadline))
+            .is_none());
+        let output = buffer
+            .pop_with_recovery(deadline, Some(deadline))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.data, [3]);
+        assert!(!output.contiguous);
+        assert!(buffer.recovery_candidate().is_none());
+    }
+
+    #[test]
+    fn contiguous_recovered_frame_does_not_wait_for_deadline() {
+        let base = Instant::now();
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(
+            timed_video_meta(100, 90_000, false, base),
+            vec![0x7c, 0x85, 1],
+        );
+        buffer.push(
+            timed_video_meta(102, 90_000, true, base),
+            vec![0x7c, 0x45, 3],
+        );
+        assert!(buffer.pop_with_recovery(base, None).is_none());
+        buffer.push(
+            timed_video_meta(101, 90_000, false, base),
+            vec![0x7c, 0x05, 2],
+        );
+        assert!(buffer.recovery_candidate().is_none());
+        let output = buffer.pop_with_recovery(base, None).unwrap().unwrap();
+        assert_eq!(output.data, [0, 0, 0, 1, 0x65, 1, 2, 3]);
+        assert!(output.contiguous);
+    }
+
+    #[test]
+    fn recovery_expiration_does_not_reuse_deadline_for_later_frames() {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(100);
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(timed_video_meta(100, 90_000, false, base), vec![0x61, 1]);
+        buffer.push(timed_video_meta(101, 93_000, true, base), vec![0x65, 2]);
+        assert_eq!(
+            buffer.recovery_candidate().unwrap().0,
+            SeqNo(100)..SeqNo(101)
+        );
+        assert!(buffer.pop_with_recovery(deadline, Some(deadline)).is_none());
+        assert_eq!(sequences(&buffer), [101]);
+        // Expiration needs recovery accounting even with an empty sequence gap.
+        assert_eq!(
+            buffer.recovery_candidate().unwrap().0,
+            SeqNo(101)..SeqNo(101)
+        );
+        assert!(buffer.pop_with_recovery(deadline, None).is_none());
+        let next_deadline = deadline + Duration::from_millis(50);
+        let output = buffer
+            .pop_with_recovery(next_deadline, Some(next_deadline))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.meta[0].seq_no, SeqNo(101));
+        assert!(!output.contiguous);
+    }
+
+    #[test]
+    fn recovery_keeps_upstream_count_threshold_for_complete_gap_candidate() {
+        let base = Instant::now();
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 2);
+        buffer.push(meta(100), vec![1]);
+        buffer.pop().unwrap().unwrap();
+        buffer.push(meta(102), vec![3]);
+        assert!(buffer.pop_with_recovery(base, None).is_none());
+        buffer.push(meta(103), vec![4]);
+        let output = buffer.pop_with_recovery(base, None).unwrap().unwrap();
+        assert_eq!(output.data, [3]);
+        assert!(!output.contiguous);
     }
 }

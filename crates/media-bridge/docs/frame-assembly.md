@@ -42,8 +42,8 @@ automatically synchronized or directly comparable across streams.
 
 These input/output types are available in `src/frame.rs`. Packet insertion is
 implemented in `src/buffer_rx.rs`, together with candidate detection and
-frame-count-based and timeout-based extraction. External recovery deadlines and server integration
-are not implemented yet. The RTP header and sender report
+frame-count-based, timeout-based and external-deadline-based extraction. RTT/NACK
+deadline calculation and server integration are not implemented yet. The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
 ## Detecting frame candidates: `frame_candidates()`
@@ -68,7 +68,7 @@ rebuilt lazily after insertion changes the queue, including overflow eviction.
 Inspection does not consume packets or change the processed cutoff. A candidate
 describes packet boundaries; it does not prove codec validity or output readiness.
 `pop()` and `pop_with_timeout()` handle frame extraction separately. External
-recovery deadlines are not implemented yet.
+recovery deadlines are handled by `pop_with_recovery()`.
 
 ## Emitting frames: `pop()`
 
@@ -104,8 +104,8 @@ continuity, not decoder recovery or successful decoding of the previous frame.
 `hold_back = 0` disables frame-count waiting and permits older packets. In the
 current count-only mode, timestamp-delimited candidates without a tail are also
 eligible. This does not guarantee that their encoded content is valid. No
-timeout is applied by `pop()`. NACK requests and external recovery deadlines are
-not implemented yet.
+timeout is applied by `pop()`. NACK requests are not implemented here; external
+recovery deadlines are handled by `pop_with_recovery()`.
 
 ## Timeout-based output: `pop_with_timeout()`
 
@@ -133,8 +133,40 @@ these calls, no automatic expiration occurs. A past deadline means processing
 is due now. Deadline arithmetic uses checked operations; an unrepresentable
 deadline returns `None`.
 
-These rules follow the copied str0m timeout path. The separate external
-recovery-deadline mode, including RTT/NACK-dependent policy, is not implemented yet.
+These rules follow the copied str0m timeout path. External recovery deadlines use
+the separate interface described below; RTT/NACK-dependent calculation is not
+implemented yet.
+
+## External recovery deadlines
+
+`recovery_candidate()` returns the half-open sequence range preceding the next
+tail-ended candidate, together with that candidate's earliest packet arrival.
+The range may contain received packets: the caller's loss/NACK register decides
+which are missing. An empty range may still require recovery accounting after a
+frame has expired. Without a suitable candidate, this method returns `None`;
+it does not itself provide a fallback deadline for an isolated incomplete frame.
+
+The caller computes a deadline and invokes `pop_with_recovery(now, deadline)`:
+
+| Situation | Behavior |
+|---|---|
+| `deadline = None` | Recovery is pending; no time-based permission to skip data. |
+| Deadline is in the future | Keep waiting on incomplete data. |
+| Deadline is reached | Discard an incomplete range, or allow an eligible complete candidate across a gap. |
+| Missing packets complete a contiguous candidate | Emit immediately, even without a deadline. |
+| Complete candidate follows a gap and `hold_back` is reached | Allow output without waiting for the deadline, matching upstream's count threshold. |
+
+After discarding an expired range, the method returns `None` so the caller can
+query the updated recovery candidate and calculate a fresh deadline. It does not
+reuse that deadline to expire younger frames. After any consumed range, the
+caller must re-evaluate recovery rather than reusing the previous deadline.
+
+The deadline is supplied per call and is not stored. This prevents a hidden
+mode switch: `pop()` remains count-only and `pop_with_timeout()` remains
+timeout-based. Use the appropriate method consistently for the stream's policy.
+The caller schedules its own wakeup at the recovery deadline; `poll_timeout()`
+is only for the local timeout API. MediaBridge sends no NACKs and does not yet
+calculate deadlines from RTT or retry status.
 
 ## Receiving packets: `push()`
 

@@ -4,7 +4,8 @@
 //! implementations, adapted to Shig's RTP types without a str0m dependency.
 //! H.264 and Opus payload depacketizers are available independently of str0m.
 //! Receive buffering, frame-count-based output and timeout-based output are
-//! available. External recovery deadlines and server integration are not implemented yet.
+//! available, including caller-supplied recovery deadlines. Server integration
+//! and RTT/NACK-based deadline calculation are not implemented yet.
 
 mod buffer_rx;
 mod error;

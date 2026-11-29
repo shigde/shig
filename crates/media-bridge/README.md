@@ -22,8 +22,11 @@ It waits across sequence gaps until `hold_back` candidates are available, then
 marks the next output non-contiguous. Later candidate boundaries are retained
 after consumption. `pop_with_timeout(now, timeout)` also expires incomplete frames
 and bounds waiting across gaps. `poll_timeout(timeout)` provides the next wakeup
-deadline without spawning a timer. External recovery deadlines and server
-integration are not implemented yet. No timeout value is selected by the crate.
+deadline without spawning a timer. `recovery_candidate()` identifies the range
+preceding a tail-ended candidate; `pop_with_recovery(now, deadline)` accepts an
+external recovery deadline instead of a local timeout. RTT/NACK-based deadline
+calculation and server integration are not implemented yet. No timeout value is
+selected by the crate.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence
