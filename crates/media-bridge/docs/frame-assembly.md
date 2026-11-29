@@ -45,6 +45,29 @@ implemented in `src/buffer_rx.rs`; frame extraction, waiting/recovery and server
 integration are not implemented yet. The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
+## Detecting frame candidates: `frame_candidates()`
+
+The buffer scans packets in sequence order and starts a candidate at a codec
+`head`. It extends that candidate only through consecutive sequence numbers with
+the same media time. A codec `tail` closes it. A consecutive packet with a new
+media time can also delimit the preceding candidate without a tail.
+
+| Situation | Result |
+|---|---|
+| `head`, consecutive packets with the same media time, then `tail` | Record a candidate with `has_tail = true`. |
+| Consecutive sequence number but a different media time | Record the preceding candidate with `has_tail = false`; consider the new packet independently. |
+| Missing sequence number | Abandon the current scan range; only a later `head` can start another candidate. Stored packets remain available for late arrivals. |
+| Tail fragment without a preceding head | Do not record a candidate for that fragment alone. |
+| Multiple NAL heads within one frame | Keep the first head until a tail or timestamp boundary is reached. |
+| Opus payload | Record one candidate per RTP payload because its codec head and tail are both true. |
+
+`FrameCandidate` contains `sequence_range` (inclusive extended sequence numbers),
+`time`, `first_received` (earliest packet arrival) and `has_tail`. Candidates are
+rebuilt lazily after insertion changes the queue, including overflow eviction.
+Inspection does not consume packets or change the processed cutoff. A candidate
+describes packet boundaries; it does not prove codec validity or output readiness.
+Frame extraction and timeout/recovery decisions are still separate future steps.
+
 ## Receiving packets: `push()`
 
 `DepacketizingBuffer::push()` accepts packet metadata and payload bytes:

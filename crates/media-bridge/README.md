@@ -15,8 +15,9 @@ decoding them.
 
 `src/buffer_rx.rs` implements receive-packet insertion: ordering by extended
 sequence number, duplicate rejection, processed-cutoff filtering and the upstream
-4,096-packet limit. It records codec boundary flags but does not yet detect frame
-candidates or emit frames. The processed cutoff will be advanced by future frame
+4,096-packet limit. `frame_candidates()` identifies contiguous packet ranges using
+codec boundary flags and media time. It does not consume packets or emit frames.
+The processed cutoff will be advanced by future frame
 extraction. Waiting, recovery and server integration are not implemented yet.
 
 `src/frame.rs` defines the receive-buffer input/output containers using the

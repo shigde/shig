@@ -3,8 +3,8 @@
 //! This crate is the destination for the selected str0m packet-processing
 //! implementations, adapted to Shig's RTP types without a str0m dependency.
 //! H.264 and Opus payload depacketizers are available independently of str0m.
-//! Receive packet insertion is available; frame extraction and server integration
-//! are not implemented yet.
+//! Receive packet insertion and candidate detection are available; frame extraction
+//! and server integration are not implemented yet.
 
 mod buffer_rx;
 mod error;
@@ -12,7 +12,7 @@ mod frame;
 mod h264;
 mod opus;
 
-pub use buffer_rx::DepacketizingBuffer;
+pub use buffer_rx::{DepacketizingBuffer, FrameCandidate};
 pub use error::PacketError;
 pub use frame::{Depacketized, MediaTime, RtpMeta, SeqNo};
 pub use h264::{H264CodecExtra, H264Depacketizer};

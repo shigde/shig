@@ -1,8 +1,8 @@
 // Adapted from str0m 0.26.0, src/packet/buffer_rx.rs. See UPSTREAM.md and LICENSE files.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, ops::RangeInclusive, sync::Arc, time::Instant};
 
-use crate::{Depacketizer, RtpMeta, SeqNo};
+use crate::{Depacketizer, MediaTime, RtpMeta, SeqNo};
 
 // Match the upstream bound, including incomplete frames.
 const MAX_BUFFERED_PACKETS: usize = 4096;
@@ -13,15 +13,32 @@ struct Entry {
     // Retained for frame assembly in the next implementation step.
     #[allow(dead_code)]
     data: Arc<[u8]>,
-    #[allow(dead_code)]
     head: bool,
-    #[allow(dead_code)]
     tail: bool,
+}
+
+/// A contiguous packet range identified as a possible frame or audio packet.
+///
+/// This describes packet boundaries only, not codec validity or output readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameCandidate {
+    /// Inclusive extended sequence-number range.
+    pub sequence_range: RangeInclusive<SeqNo>,
+    /// Shared media time of the packets in this candidate.
+    pub time: MediaTime,
+    /// Earliest local arrival time among the candidate's packets.
+    pub first_received: Instant,
+    /// Whether the last packet has the codec's tail flag.
+    ///
+    /// False means a consecutive packet with a different media time delimited
+    /// this candidate. For H.264 the tail flag is the RTP marker bit; for Opus
+    /// it is always true, regardless of that bit.
+    pub has_tail: bool,
 }
 
 /// Receives and orders RTP payloads for one stream using one codec depacketizer.
 ///
-/// Currently implements packet insertion only. Frame detection, output and
+/// Implements packet insertion and candidate detection. Frame output and
 /// waiting/recovery behavior will be added separately. Supply already extended
 /// sequence numbers and timestamps from a single stream and clock domain.
 #[derive(Debug)]
@@ -29,12 +46,14 @@ pub struct DepacketizingBuffer<D: Depacketizer> {
     depack: D,
     hold_back: usize,
     queue: VecDeque<Entry>,
+    candidates: Vec<FrameCandidate>,
+    candidates_dirty: bool,
     // Frame extraction will advance this cutoff when output is implemented.
     last_processed: Option<SeqNo>,
 }
 
 impl<D: Depacketizer> DepacketizingBuffer<D> {
-    /// Creates an insertion-only buffer.
+    /// Creates a buffer with packet insertion and candidate detection.
     ///
     /// As upstream, `hold_back == 0` allows packets at or before the processed
     /// cutoff. Frame-count waiting is not implemented in this step.
@@ -43,6 +62,8 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
             depack,
             hold_back,
             queue: VecDeque::new(),
+            candidates: Vec::new(),
+            candidates_dirty: false,
             last_processed: None,
         }
     }
@@ -83,6 +104,69 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
                 tail,
             },
         );
+        self.candidates_dirty = true;
+    }
+
+    /// Returns candidates in sequence order, rebuilding boundaries after insertion.
+    ///
+    /// This does not consume packets or apply waiting/timeout decisions. A media
+    /// time change delimits the preceding candidate only without a sequence gap.
+    pub fn frame_candidates(&mut self) -> &[FrameCandidate] {
+        if !self.candidates_dirty {
+            return &self.candidates;
+        }
+        self.candidates_dirty = false;
+        self.candidates.clear();
+
+        let mut start: Option<usize> = None;
+        let mut first_received = None;
+
+        for (index, entry) in self.queue.iter().enumerate() {
+            if let Some(first) = start {
+                let previous = &self.queue[index - 1];
+                let consecutive =
+                    previous.meta.seq_no.0.checked_add(1) == Some(entry.meta.seq_no.0);
+                let same_time = self.queue[first].meta.time == entry.meta.time;
+
+                if consecutive && !same_time {
+                    self.candidates.push(FrameCandidate {
+                        sequence_range: self.queue[first].meta.seq_no..=previous.meta.seq_no,
+                        time: self.queue[first].meta.time,
+                        first_received: first_received.expect("candidate has an arrival time"),
+                        has_tail: false,
+                    });
+                }
+                if !consecutive || !same_time {
+                    start = None;
+                    first_received = None;
+                }
+            }
+
+            if start.is_none() && entry.head {
+                start = Some(index);
+                first_received = Some(entry.meta.received);
+            }
+
+            let Some(first) = start else {
+                continue;
+            };
+            let received = first_received
+                .expect("candidate has an arrival time")
+                .min(entry.meta.received);
+            first_received = Some(received);
+            if entry.tail {
+                self.candidates.push(FrameCandidate {
+                    sequence_range: self.queue[first].meta.seq_no..=entry.meta.seq_no,
+                    time: self.queue[first].meta.time,
+                    first_received: received,
+                    has_tail: true,
+                });
+                start = None;
+                first_received = None;
+            }
+        }
+
+        &self.candidates
     }
 }
 
@@ -205,5 +289,99 @@ mod tests {
         let entry = &buffer.queue[0];
         assert!(!entry.meta.header.marker);
         assert!(entry.head && entry.tail);
+    }
+
+    fn video_meta(seq: u64, ticks: u64, marker: bool) -> RtpMeta {
+        let mut meta = meta(seq);
+        meta.time.ticks = ticks;
+        meta.header.timestamp = ticks as u32;
+        meta.header.marker = marker;
+        meta
+    }
+
+    #[test]
+    fn late_fragment_completes_candidate_and_preserves_earliest_arrival() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        let tail = video_meta(102, 90_000, true);
+        let earliest = tail.received;
+        buffer.push(tail, vec![0x7c, 0x45, 3]);
+        buffer.push(video_meta(100, 90_000, false), vec![0x7c, 0x85, 1]);
+        assert!(buffer.frame_candidates().is_empty());
+        buffer.push(video_meta(101, 90_000, false), vec![0x7c, 0x05, 2]);
+        let candidates = buffer.frame_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].sequence_range, SeqNo(100)..=SeqNo(102));
+        assert_eq!(candidates[0].first_received, earliest);
+        assert!(candidates[0].has_tail);
+    }
+
+    #[test]
+    fn multiple_nal_starts_with_same_timestamp_form_one_candidate() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, false), vec![0x67, 1]);
+        buffer.push(video_meta(101, 90_000, false), vec![0x68, 2]);
+        assert!(buffer.frame_candidates().is_empty());
+        buffer.push(video_meta(102, 90_000, true), vec![0x65, 3]);
+        let snapshot = buffer.frame_candidates().to_vec();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].sequence_range, SeqNo(100)..=SeqNo(102));
+        assert_eq!(buffer.frame_candidates(), snapshot);
+        assert_eq!(buffer.queue.len(), 3);
+    }
+
+    #[test]
+    fn timestamp_change_without_gap_delimits_markerless_candidate() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, false), vec![0x61, 1]);
+        buffer.push(video_meta(101, 90_000, false), vec![0x61, 2]);
+        assert!(buffer.frame_candidates().is_empty());
+        buffer.push(video_meta(102, 93_000, true), vec![0x61, 3]);
+        let candidates = buffer.frame_candidates();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].sequence_range, SeqNo(100)..=SeqNo(101));
+        assert!(!candidates[0].has_tail);
+        assert_eq!(candidates[1].sequence_range, SeqNo(102)..=SeqNo(102));
+        assert!(candidates[1].has_tail);
+    }
+
+    #[test]
+    fn timestamp_change_across_gap_does_not_close_incomplete_candidate() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, false), vec![0x61, 1]);
+        buffer.push(video_meta(102, 93_000, true), vec![0x61, 2]);
+        let candidates = buffer.frame_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].sequence_range, SeqNo(102)..=SeqNo(102));
+    }
+
+    #[test]
+    fn orphan_fragment_tail_is_not_a_candidate() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, true), vec![0x7c, 0x45, 1]);
+        assert!(buffer.frame_candidates().is_empty());
+    }
+
+    #[test]
+    fn each_opus_packet_is_a_separate_candidate_even_with_same_timestamp() {
+        let mut buffer = DepacketizingBuffer::new(OpusDepacketizer, 3);
+        buffer.push(meta(100), vec![1]);
+        buffer.push(meta(101), vec![2]);
+        let candidates = buffer.frame_candidates();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].sequence_range, SeqNo(100)..=SeqNo(100));
+        assert_eq!(candidates[1].sequence_range, SeqNo(101)..=SeqNo(101));
+        assert!(candidates.iter().all(|candidate| candidate.has_tail));
+    }
+
+    #[test]
+    fn overflow_rebuild_does_not_keep_evicted_fragment_start() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(1, 90_000, false), vec![0x7c, 0x85, 1]);
+        buffer.push(video_meta(2, 90_000, true), vec![0x7c, 0x45, 2]);
+        assert_eq!(buffer.frame_candidates().len(), 1);
+        for seq in 3..=MAX_BUFFERED_PACKETS as u64 + 1 {
+            buffer.push(video_meta(seq, 93_000, false), vec![0x7c, 0x05, 3]);
+        }
+        assert!(buffer.frame_candidates().is_empty());
     }
 }
