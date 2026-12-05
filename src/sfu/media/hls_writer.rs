@@ -1,4 +1,4 @@
-//! Persist moq-hls output. Subscription, timing and transmuxing belong to moq-hls.
+//! Persist HLS using MoQ's timeline, CMAF muxer, and playlist helpers.
 use anyhow::{bail, ensure, Context};
 use moq_hls::export::{master, renditions::Event, Broadcaster, Kind, Rendition};
 use std::{
@@ -10,7 +10,11 @@ use std::{
 use tokio::{fs, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+#[path = "adaptive.rs"]
+mod adaptive;
+
 pub(super) struct HlsWriter {
+    adaptive: Option<adaptive::Prepared>,
     broadcaster: Arc<Broadcaster>,
     directory: PathBuf,
     after: u64,
@@ -25,17 +29,19 @@ struct SavedRendition {
 impl HlsWriter {
     pub async fn open(source: moq_mux::Source, directory: PathBuf) -> anyhow::Result<Self> {
         let prepare_started = Instant::now();
-        let prepared = Self::prepare(source).await;
+        let prepared = Self::prepare(source.clone()).await;
         crate::metrics::recorder::preparation_finished(
             prepare_started.elapsed(),
             prepared.is_err(),
         );
         let (broadcaster, after) = prepared?;
+        let adaptive = adaptive::prepare(&source).await?;
         // Only an actual recording creates a directory; never create the configured root here.
         fs::create_dir(&directory)
             .await
             .context("Cannot create recording directory")?;
         Ok(Self {
+            adaptive,
             broadcaster,
             directory,
             after,
@@ -86,9 +92,13 @@ impl HlsWriter {
         Ok((broadcaster, after))
     }
 
-    pub async fn run(self, stop: CancellationToken) -> anyhow::Result<u64> {
+    pub async fn run(mut self, stop: CancellationToken) -> anyhow::Result<u64> {
         let _active = crate::metrics::recorder::ActiveRecording::start();
-        let result = self.record(stop.clone()).await;
+        let result = if let Some(prepared) = self.adaptive.take() {
+            adaptive::record(&self, prepared, stop.clone()).await
+        } else {
+            self.record(stop.clone()).await
+        };
         if result.is_err() {
             crate::metrics::recorder::recording_failed();
         }
@@ -312,6 +322,10 @@ async fn write_playlist(path: &Path, contents: &str) -> anyhow::Result<()> {
     fs::rename(temporary, path).await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "hls_writer_resolution_test.rs"]
+mod resolution_tests;
 
 #[cfg(test)]
 mod tests {
