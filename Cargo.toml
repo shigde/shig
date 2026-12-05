@@ -62,11 +62,11 @@ futures-util = "0.3.31"
 hex = "0.4.3"
 
 ## WebRTC Lobby
-webrtc = { version = "0.21.1" }
-rtc = { version = "0.21.1" }
-rtcp = { version = "0.21.1", package = "rtc-rtcp" }
-rtp = { version = "0.21.1", package = "rtc-rtp" }
-rtc-sdp = { version = "0.21.1" }
+webrtc = { version = "0.21.2" }
+rtc = { version = "0.21.2" }
+rtcp = { version = "0.21.2", package = "rtc-rtcp" }
+rtp = { version = "0.21.2", package = "rtc-rtp" }
+rtc-sdp = { version = "0.21.2" }
 
 ## MoQ relay serve ##########
 axum = "0.8"
