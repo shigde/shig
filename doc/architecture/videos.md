@@ -32,6 +32,20 @@ or having it published does not by itself prevent a new recording. A still-runni
 recording/finalization task does. Stop addresses the video ID, not the source
 stream ID. The HLS writer persists duration, archive reference and the ready state.
 
+H.264 recordings read MoQ's aligned timeline and fetch the groups named by each
+completed record. The public `moq-mux` CMAF muxer derives each group's avcC and
+geometry from its own inline SPS/PPS, rather than pairing it with the live HLS
+rendition's cached init or the latest catalog dimensions. No transcoding or
+dependency patch is involved. Other video codecs retain the `moq-hls` cursor.
+
+When decoder configuration changes at a keyframe, the recorder writes a new init
+file and an `EXT-X-MAP`, with an `EXT-X-DISCONTINUITY` on both video and audio.
+A change inside one source timeline span splits that span on the keyframe for
+both playlists. Original media timestamps are retained; audio is not restarted
+or independently rebased. Every saved segment contains one decoder configuration.
+Stopping drains no new timeline records, but completes any disk write in progress;
+ending the source drains the already published timeline through held track handles.
+
 Each active recording retains its Tokio task handle as well as its result channel.
 Task liveness, not a stored `recording` status or a missing result, decides whether
 another start is blocked. Before starting or stopping, the owner API holds the
