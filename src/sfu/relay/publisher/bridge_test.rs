@@ -26,6 +26,62 @@ fn input(
 }
 
 #[test]
+fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
+    let now = Instant::now();
+    let mut ingest = Ingest::new(7, 42, 90_000, "sprop-parameter-sets=ZwE=,aAI=").unwrap();
+    // Same sender instant, but audio initially arrives 1.2 s after video.
+    ingest.push(input(42, 100, 90_000, true, &[0x65, 1], now), true).unwrap();
+    assert_eq!(ingest.drain(now).unwrap()[0].timestamp_us, 0);
+    let audio_start = now + Duration::from_millis(1200);
+    ingest.push(input(7, 10, 48_000, false, &[0xf8, 0xff, 0xfe], audio_start), false).unwrap();
+    assert_eq!(ingest.drain(audio_start).unwrap()[0].timestamp_us, 1_200_000);
+    assert!(!ingest.request_keyframe);
+
+    for (video, ssrc, seq, rtp, report_rtp, data) in [
+        (false, 7, 11, 48_960, 48_000, &[0xf8, 0xff, 0xfe][..]),
+        (true, 42, 101, 91_800, 90_000, &[0x61, 2][..]),
+    ] {
+        let mut packet = input(ssrc, seq, rtp, video, data, now + Duration::from_millis(1220));
+        packet.sender_report = Some(Arc::new(rtcp::sender_report::SenderReport {
+            ssrc, ntp_time: 100u64 << 32, rtp_time: report_rtp, ..Default::default()
+        }));
+        ingest.push(packet, video).unwrap();
+    }
+    let frames = ingest.drain(now + Duration::from_millis(1220)).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].timestamp_us, 1_220_000);
+    assert_eq!(frames[1].timestamp_us, 20_000);
+    assert!(!frames[1].stepped);
+    assert!(!ingest.waiting_keyframe, "valid delta frames must continue flowing");
+    assert!(std::mem::take(&mut ingest.request_keyframe), "deferred correction must request a keyframe immediately");
+
+    // If the shared PLI gate suppressed that request, a following delta retries.
+    ingest.push(input(42, 102, 93_600, true, &[0x61, 3], now + Duration::from_millis(1240)), true).unwrap();
+    assert_eq!(ingest.drain(now + Duration::from_millis(1240)).unwrap().len(), 1);
+    assert!(std::mem::take(&mut ingest.request_keyframe));
+
+    // The requested keyframe applies the correction and ends these requests.
+    for (video, ssrc, seq, rtp, data) in [
+        (false, 7, 12, 50_880, &[0xf8, 0xff, 0xfe][..]),
+        (true, 42, 103, 95_400, &[0x65, 4][..]),
+    ] {
+        ingest.push(input(ssrc, seq, rtp, video, data, now + Duration::from_millis(1260)), video).unwrap();
+    }
+    let frames = ingest.drain(now + Duration::from_millis(1260)).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].timestamp_us, frames[1].timestamp_us);
+    assert_eq!(frames[1].timestamp_us, 1_260_000);
+    assert!(frames[1].keyframe && frames[1].stepped);
+    assert!(!ingest.request_keyframe);
+
+    ingest.push(input(42, 104, 97_200, true, &[0x61, 5], now + Duration::from_millis(1280)), true).unwrap();
+    let frames = ingest.drain(now + Duration::from_millis(1280)).unwrap();
+    assert_eq!(frames[0].timestamp_us, 1_280_000);
+    assert!(!frames[0].stepped);
+    assert!(!ingest.request_keyframe);
+}
+
+#[test]
 fn pending_nack_survives_old_timeout_and_frame_count_then_accepts_repair() {
     use rtc::interceptor::{AttributedPacket, Packet, TaggedPacket};
     use rtc::sansio::Protocol;

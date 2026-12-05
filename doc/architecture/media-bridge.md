@@ -69,6 +69,10 @@ expiry; storage remains bounded and the existing keyframe-request policy remains
 Playback starts using arrival-anchored RTP deltas. Sender Reports later correlate
 audio and video on a common sender clock. Large forward corrections wait until
 an allowed group boundary, then the importer receives a discontinuity marker.
+While a video correction is deferred, the bridge requests a keyframe immediately
+through the existing shared 200 ms PLI gate instead of waiting for the periodic
+timer. Subsequent deferred delta frames retry through that gate until a keyframe
+applies the correction. Valid delta frames keep flowing in the meantime.
 RTP clock rates and channel counts come from negotiated media capabilities.
 
 ## H.264 admission and parameter sets

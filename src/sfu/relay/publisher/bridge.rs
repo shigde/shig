@@ -240,6 +240,12 @@ impl Ingest {
             .map(ssrc, arrival, frame.time, !video || keyframe)
             .context("MediaBridge could not map frame time")?;
         self.clock_diagnostics.frame(video, frame.time, arrival, mapped, Instant::now());
+        // A sender-clock correction must not wait for the periodic keyframe timer.
+        // Keep retrying while deferred; the publisher's existing shared PLI gate
+        // limits requests, including when another request source got there first.
+        if video && mapped.deferred {
+            self.request_keyframe = true;
+        }
         Ok(Some(Output {
             video,
             keyframe,
