@@ -19,6 +19,7 @@ mod tests {
     fn media(id: &str, peer_id: &PeerId, mid: &str) -> Media {
         let (relay_rtp_tx, _relay_rtp_rx) = broadcast::channel(1);
         Media {
+            nack_recovery: Arc::default(),
             id: MediaId(id.to_string()),
             peer_id: peer_id.clone(),
             mid: mid.to_string(),

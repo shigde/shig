@@ -1,0 +1,12 @@
+[package]
+name = "media-bridge"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "RTP depacketization and encoded frame assembly for Shig"
+publish = false
+
+[dependencies]
+rtp = { version = "0.21.2", package = "rtc-rtp" }
+rtcp = { version = "0.21.2", package = "rtc-rtcp" }

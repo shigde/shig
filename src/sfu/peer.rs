@@ -103,7 +103,7 @@ impl Actor for Peer {
     type Context = Context<Self>;
 
     fn started(&mut self, ctx: &mut Context<Self>) {
-        log::info!("peer actor peer_id={} is alive", self.id);
+        log::debug!("peer actor peer_id={} is alive", self.id);
         if matches!(self.role, PeerRole::Device { .. }) {
             ctx.run_later(Duration::from_secs(30), |peer, ctx| {
                 if !peer.publish_connection_ready {
@@ -115,7 +115,7 @@ impl Actor for Peer {
 
     fn stopped(&mut self, _ctx: &mut Context<Self>) {
         self.stop_data_channel_reader();
-        log::info!("peer actor peer_id={} is stopped", self.id);
+        log::debug!("peer actor peer_id={} is stopped", self.id);
     }
 }
 
@@ -129,7 +129,7 @@ impl Handler<PeerCreatePublishAnswer> for Peer {
     type Result = ResponseActFuture<Self, PeerResult<String>>;
 
     fn handle(&mut self, msg: PeerCreatePublishAnswer, ctx: &mut Self::Context) -> Self::Result {
-        log::info!("Init (Publish) for peer actor peer_id={}", self.id);
+        log::debug!("Init (Publish) for peer actor peer_id={}", self.id);
         let endpoint_id = EndpointId::new(self.id.clone(), EndpointKind::Publish);
         let handler = Arc::new(EndpointEventHandler::new(
             endpoint_id.clone(),
@@ -304,7 +304,7 @@ impl Handler<PeerCreateSubscribeOffer> for Peer {
         if matches!(self.role, PeerRole::Device { .. }) {
             return Box::pin(async { Err(PeerError::SubscribeNotAllowed) }.into_actor(self));
         }
-        log::info!(
+        log::debug!(
             "setup subscribe endpoint for peer actor peer_id={}",
             self.id
         );
@@ -325,7 +325,7 @@ impl Handler<PeerCreateSubscribeOffer> for Peer {
                 for media in msg.medias {
                     match subscribe_endpoint.add_media(media.clone()).await {
                         Ok(_) => {
-                            log::info!("added media to subscribe endpoint, peer_id={}, media_id={}, kind={}", peer_id, media.id, media.kind);
+                            log::debug!("added media to subscribe endpoint, peer_id={}, media_id={}, kind={}", peer_id, media.id, media.kind);
                         }
                         Err(e) => {
                             log::error!(
@@ -369,7 +369,7 @@ impl Handler<PeerReceiveSubscribeAnswer> for Peer {
         if matches!(self.role, PeerRole::Device { .. }) {
             return Box::pin(async { Err(PeerError::SubscribeNotAllowed) }.into_actor(self));
         }
-        log::info!(
+        log::debug!(
             "set subscribe endpoint answer for peer actor peer_id={}",
             self.id
         );
@@ -550,13 +550,13 @@ impl Handler<OnDataChannel> for Peer {
             async move {
                 match event {
                     EventType::Open => {
-                        log::info!("Publish DataChannel open: attach to control");
+                        log::debug!("Publish DataChannel open: attach to control");
                         let mut control = control_arc.lock().await;
                         let _ = control.set_dc(dc).await;
                         parent.do_send(PeerControlReady { id: peer_id });
                     }
                     EventType::Closed => {
-                        log::info!("Publish DataChannel close: remove from control");
+                        log::debug!("Publish DataChannel close: remove from control");
                         let mut control = control_arc.lock().await;
                         control.detach_channel(dc);
                     }
@@ -608,7 +608,7 @@ impl Handler<DataChannelMsg> for Peer {
                         };
 
                         if is_answer_stale {
-                            log::info!("ignore staled answer peer_id={}", peer_id);
+                            log::debug!("ignore staled answer peer_id={}", peer_id);
                             return Ok(None);
                         }
 
@@ -674,7 +674,7 @@ impl Handler<MuteRemoteMedia> for Peer {
         let control_arc = self.control_channel.clone();
         let mute = msg.mute;
         let media_id = msg.media_id;
-        log::info!(
+        log::debug!(
             "send mute remote signal for peer_id={} media_id={}",
             peer_id.clone(),
             media_id.clone()
@@ -761,7 +761,7 @@ impl Handler<PeerShutdown> for Peer {
                 ctx.cancel_future(timer);
             }
         }
-        log::info!("shutting down peer actor peer_id={}", self.id);
+        log::debug!("shutting down peer actor peer_id={}", self.id);
         self.stop_data_channel_reader();
 
         let peer_id = self.id.clone();
@@ -772,7 +772,7 @@ impl Handler<PeerShutdown> for Peer {
 
         Box::pin(
             async move {
-                log::info!("cleanup peer actor, peer_id={}", peer_id);
+                log::debug!("cleanup peer actor, peer_id={}", peer_id);
                 if let Some(publish_endpoint_arc) = publish_endpoint {
                     {
                         let publish_endpoint = publish_endpoint_arc.lock().await;
@@ -794,7 +794,7 @@ impl Handler<PeerShutdown> for Peer {
             }
             .into_actor(self)
             .map(|_, actor, ctx| {
-                log::info!("stop peer actor, peer_id={}", actor.id);
+                log::debug!("stop peer actor, peer_id={}", actor.id);
                 ctx.stop();
             }),
         )

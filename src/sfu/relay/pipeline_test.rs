@@ -221,9 +221,9 @@ async fn h264_rtp_yields_annex_b_access_unit() {
 async fn h264_missing_fu_end_recovers_at_next_keyframe_without_sequence_gap() {
     let mut pipeline = MediaPipeline::start(config(VideoCodec::H264)).unwrap();
     let source = gst::parse::launch(
-        "videotestsrc num-buffers=6 ! video/x-raw,width=320,height=240,framerate=30/1 \
+        "videotestsrc is-live=true num-buffers=6 ! video/x-raw,width=320,height=240,framerate=30/1 \
          ! x264enc tune=zerolatency key-int-max=2 bframes=0 \
-         ! rtph264pay config-interval=-1 pt=96 mtu=800 ! appsink name=rtp sync=false",
+         ! rtph264pay config-interval=-1 pt=96 mtu=800 ! appsink name=rtp sync=true",
     )
     .unwrap()
     .downcast::<gst::Pipeline>()
@@ -468,18 +468,22 @@ async fn publisher_delivers_frames_and_can_stop_and_restart() {
         ]);
         video
             .relay_rtp_tx
-            .send(std::sync::Arc::new(rtp::packet::Packet {
-                header: rtp::header::Header {
-                    version: 2,
-                    payload_type: 96,
-                    marker: true,
-                    sequence_number: 1,
-                    timestamp: 90_000,
-                    ssrc: 42,
-                    ..Default::default()
-                },
-                payload: keyframe,
-            }))
+            .send(crate::sfu::media::RelayRtpPacket {
+                received: std::time::Instant::now(),
+                sender_report: None,
+                packet: std::sync::Arc::new(rtp::packet::Packet {
+                    header: rtp::header::Header {
+                        version: 2,
+                        payload_type: 96,
+                        marker: true,
+                        sequence_number: 1,
+                        timestamp: 90_000,
+                        ssrc: 42,
+                        ..Default::default()
+                    },
+                    payload: keyframe,
+                }),
+            })
             .unwrap();
         let mut output = moq_mux::container::Consumer::new(
             subscriber,

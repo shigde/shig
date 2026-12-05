@@ -85,7 +85,7 @@ pub(crate) async fn create_data_channel(
     let data_channel = peer_connection
         .create_data_channel(endpoint_id.as_kind().channel_label(), None)
         .await?;
-    log::info!("created data channel, endpoint_id={endpoint_id}");
+    log::debug!("created data channel, endpoint_id={endpoint_id}");
     let reader = start_data_channel_reader(data_channel.clone(), peer_addr, endpoint_id);
     Ok((data_channel, reader))
 }
@@ -136,7 +136,7 @@ pub(crate) fn start_data_channel_reader(
             };
 
             let Some(event) = event else {
-                log::info!("DataChannel event stream ended: endpoint_id={}", endpoint_id);
+                log::debug!("DataChannel event stream ended: endpoint_id={}", endpoint_id);
                 peer_addr.do_send(OnDataChannel {
                     event: EventType::Closed,
                     endpoint_id: endpoint_id.clone(),
@@ -147,7 +147,7 @@ pub(crate) fn start_data_channel_reader(
 
             match event {
                 DataChannelEvent::OnOpen => {
-                    log::info!("DataChannel opened: endpoint_id={}", endpoint_id);
+                    log::debug!("DataChannel opened: endpoint_id={}", endpoint_id);
                     peer_addr.do_send(OnDataChannel {
                         event: EventType::Open,
                         endpoint_id: endpoint_id.clone(),
@@ -164,7 +164,7 @@ pub(crate) fn start_data_channel_reader(
                     }
                 }
                 DataChannelEvent::OnClose => {
-                    log::info!("DataChannel closed: endpoint_id={}", endpoint_id);
+                    log::debug!("DataChannel closed: endpoint_id={}", endpoint_id);
                     peer_addr.do_send(OnDataChannel {
                         event: EventType::Closed,
                         endpoint_id: endpoint_id.clone(),

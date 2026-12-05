@@ -146,7 +146,7 @@ impl Handler<SetLobbyOnline> for DbActor {
     type Result = Result<(), String>;
 
     fn handle(&mut self, msg: SetLobbyOnline, _: &mut SyncContext<Self>) -> Self::Result {
-        log::info!("set lobby online lobby_uuid={}, stream_uuid={}", msg.lobby_uuid.as_str(), msg.stream_uuid.as_str());
+        log::debug!("set lobby online lobby_uuid={}, stream_uuid={}", msg.lobby_uuid.as_str(), msg.stream_uuid.as_str());
         self.set_lobby_online_state(&msg.lobby_uuid.as_str(), &msg.stream_uuid.as_str())
     }
 }
@@ -155,7 +155,7 @@ impl Handler<SetLobbyOffline> for DbActor {
     type Result = Result<(), Error>;
 
     fn handle(&mut self, msg: SetLobbyOffline, _: &mut SyncContext<Self>) -> Self::Result {
-        log::info!("set lobby offline lobby_uuid={}", msg.lobby_uuid.as_str());
+        log::debug!("set lobby offline lobby_uuid={}", msg.lobby_uuid.as_str());
         self.set_lobby_offline_state(&msg.lobby_uuid.as_str())
     }
 }
@@ -164,7 +164,7 @@ impl Handler<AddParticipant> for DbActor {
     type Result = Result<(), String>;
 
     fn handle(&mut self, msg: AddParticipant, _: &mut SyncContext<Self>) -> Self::Result {
-        log::info!(
+        log::debug!(
             "add participant lobby_uuid={}, stream_uuid={}, user_uuid={}",
             msg.lobby_uuid,
             msg.stream_uuid,
@@ -182,7 +182,7 @@ impl Handler<RemoveParticipant> for DbActor {
     type Result = Result<(), Error>;
 
     fn handle(&mut self, msg: RemoveParticipant, _: &mut SyncContext<Self>) -> Self::Result {
-        log::info!(
+        log::debug!(
             "remove participant lobby_uuid={}, stream_uuid={}, user_uuid={}",
             msg.lobby_uuid,
             msg.stream_uuid,

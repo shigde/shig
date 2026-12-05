@@ -17,7 +17,7 @@ diesel migration run
 cargo run -- --config config/dev.toml
 ```
 
-Livestream publishing uses an in-process GStreamer pipeline (>= 1.24), not FFmpeg. See [Relay Architecture](doc/architecture/relay.md) for required plugins and Linux packages.
+H.264/Opus livestream publishing uses the in-process MediaBridge crate. Other supported video codecs retain the GStreamer path (>= 1.24). See [Relay Architecture](doc/architecture/relay.md) for the paths and required Linux packages.
 
 ## Install
 

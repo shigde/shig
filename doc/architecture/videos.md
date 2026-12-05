@@ -28,15 +28,25 @@ with an archive reference. Unpublishing preserves the video and its media.
 
 `pending -> recording -> processing -> ready`, with `failed` for a recording error.
 Only one recording can be active per source stream. Processing an earlier video
-or having it published does not prevent a new recording. Stop addresses the video
-ID, not the source stream ID. Final duration, archive reference and the ready
-transition belong to the future archive-writer integration.
+or having it published does not by itself prevent a new recording. A still-running
+recording/finalization task does. Stop addresses the video ID, not the source
+stream ID. The HLS writer persists duration, archive reference and the ready state.
 
-The archive backend remains unconnected. Recording start therefore currently
-returns HTTP 503 and stores the attempt as failed, with its error and ID in the
-response data. It never claims a successful recording. The metadata-only creation
-endpoint creates a pending video without starting an archive writer or touching
-the filesystem.
+Each active recording retains its Tokio task handle as well as its result channel.
+Task liveness, not a stored `recording` status or a missing result, decides whether
+another start is blocked. Before starting or stopping, the owner API holds the
+per-stream operation lock and marks `recording`/`processing` rows with no matching
+running task as `failed`, with an interruption error. This covers a fresh process
+after a crash as well as a panicked, aborted or normally ended task whose final
+state was not persisted. A hanging but unfinished task is still considered active;
+this is not a progress watchdog. No files are removed or advertised as ready.
+
+A stop of an orphaned recording returns its terminal failed resource, allowing
+the SDK to leave its Recording state. It never cancels a newer recording for the
+same source. Ready/failed videos and metadata-only pending snapshots are preserved.
+Recording start failures return HTTP 503 with the failed attempt in the response.
+The metadata-only creation endpoint creates a pending video without starting a
+writer or touching the filesystem.
 
 ## REST
 

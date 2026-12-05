@@ -59,16 +59,16 @@ impl Actor for Sfu {
     type Context = Context<Self>;
 
     fn started(&mut self, _ctx: &mut Context<Self>) {
-        log::info!("Sfu actor is alive");
+        log::debug!("Sfu actor is alive");
     }
 
     fn stopping(&mut self, _ctx: &mut Context<Self>) -> Running {
-        log::info!("Sfu actor is stopping");
+        log::debug!("Sfu actor is stopping");
         Running::Stop
     }
 
     fn stopped(&mut self, _ctx: &mut Context<Self>) {
-        log::info!("Sfu actor is stopped");
+        log::debug!("Sfu actor is stopped");
     }
 }
 
@@ -115,7 +115,7 @@ impl Handler<PublishLobby> for Sfu {
             Some(lobby_addr) => lobby_addr.clone(),
         };
 
-        log::info!("peer joining lobby, peer_id={}, lobby_id={}", msg.user_uuid, lobby_uuid);
+        log::debug!("peer joining lobby, peer_id={}, lobby_id={}", msg.user_uuid, lobby_uuid);
         let request = lobby_addr.send(Publish {
             user_uuid: msg.user_uuid,
             stream_uuid: msg.stream_uuid,
@@ -196,7 +196,7 @@ impl Handler<SubscribeLobby> for Sfu {
         let user_uuid = msg.user_uuid.clone();
         let answer = msg.answer.clone();
         let fut = async move {
-            log::info!(
+            log::debug!(
                 "peer subscribing lobby,  peer_id={}, lobby_id={}, kind={}",
                 user_uuid.clone(),
                 lobby_uuid.clone(),
@@ -246,7 +246,7 @@ impl Handler<LeaveLobby> for Sfu {
 
         let user_uuid = msg.user_uuid.clone();
         let fut = async move {
-            log::info!(
+            log::debug!(
                 "peer leave lobby, peer_id={}, lobby_id={}",
                 user_uuid.clone(),
                 lobby_uuid.clone(),
@@ -290,7 +290,7 @@ impl Handler<PublishLobbyStream> for Sfu {
 
         let fut = async move {
             let is_publishing = msg.publishing;
-            log::info!(
+            log::debug!(
                 "handle lobby streaming: publishing: {}, lobby_id={}",
                 is_publishing,
                 lobby_uuid.clone()

@@ -1,4 +1,4 @@
-//! Temporary, opt-in capture of GStreamer's H.264 access units before MoQ import.
+//! Opt-in capture of H.264 RTP and access units before MoQ import.
 use super::pipeline::Frame;
 use anyhow::{Context, Result};
 use gstreamer as gst;
@@ -18,6 +18,7 @@ const QUEUE_SIZE: usize = 512;
 #[derive(Debug)]
 enum Capture {
     Frame(gst::Sample),
+    Encoded { data: bytes::Bytes, pts_us: u64, keyframe: bool, contiguous: bool },
     Rtp {
         packet: Arc<rtp::packet::Packet>,
         elapsed_us: u64,
@@ -32,6 +33,14 @@ pub(super) struct H264Diagnostics {
 
 impl H264Diagnostics {
     pub async fn open(directory: &Path, stream: &str) -> Option<Self> {
+        Self::open_stage(directory, stream, false).await
+    }
+
+    pub async fn open_bridge(directory: &Path, stream: &str) -> Option<Self> {
+        Self::open_stage(directory, stream, true).await
+    }
+
+    async fn open_stage(directory: &Path, stream: &str, bridge: bool) -> Option<Self> {
         let directory = directory.to_owned();
         let stream = stream.to_owned();
         let opened = tokio::task::spawn_blocking(move || {
@@ -59,10 +68,10 @@ impl H264Diagnostics {
                 "{}",
                 serde_json::json!({
                     "event": "start", "stream": stream, "format": "annex-b",
-                    "stage": "after-gstreamer-before-recovery-and-moq",
+                    "stage": if bridge { "after-media-bridge-before-moq" } else { "after-gstreamer-before-recovery-and-moq" },
                     "max_bytes": MAX_BYTES,
                     "rtp_format": "concatenated-rtp-packets-indexed-by-offset",
-                    "rtp_stage": "before-gstreamer-appsrc",
+                    "rtp_stage": if bridge { "before-media-bridge" } else { "before-gstreamer-appsrc" },
                     "rtp_padding": "removed-as-in-gstreamer-input",
                 })
             )?;
@@ -97,6 +106,10 @@ impl H264Diagnostics {
 
     pub fn capture(&mut self, frame: &Frame) {
         self.send(Capture::Frame(frame.sample.clone()));
+    }
+
+    pub fn capture_encoded(&mut self, data: bytes::Bytes, pts_us: u64, keyframe: bool, contiguous: bool) {
+        self.send(Capture::Encoded { data, pts_us, keyframe, contiguous });
     }
 
     pub fn capture_rtp(&mut self, packet: &Arc<rtp::packet::Packet>) {
@@ -139,6 +152,24 @@ fn write_capture(
     while let Some(item) = frames.blocking_recv() {
         let sample = match item {
             Capture::Frame(sample) => sample,
+            Capture::Encoded { data, pts_us, keyframe, contiguous } => {
+                let size = data.len() as u64;
+                if size > max_bytes.saturating_sub(offset + rtp_offset) {
+                    reason = "size-limit";
+                    break;
+                }
+                raw.write_all(&data)?;
+                number += 1;
+                writeln!(index, "{}", serde_json::json!({
+                    "event": "frame", "number": number, "offset": offset, "size": size,
+                    "pts_us": pts_us, "dts_us": null, "keyframe": keyframe, "contiguous": contiguous,
+                    "flags": "media-bridge",
+                }))?;
+                offset += size;
+                raw.flush()?;
+                index.flush()?;
+                continue;
+            }
             Capture::Rtp { packet, elapsed_us } => {
                 // Match MediaPipeline::push: the WebRTC receiver already removed padding.
                 let mut header = packet.header.clone();
@@ -215,6 +246,26 @@ fn write_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_media_bridge_bytes_without_constructing_gstreamer_samples() {
+        let (sender, receiver) = mpsc::channel(2);
+        sender.try_send(Capture::Encoded {
+            data: bytes::Bytes::from_static(&[0, 0, 0, 1, 0x65, 7]),
+            pts_us: 1234, keyframe: true, contiguous: false,
+        }).unwrap();
+        drop(sender);
+        let (mut raw, mut index, mut rtp) = (Vec::new(), Vec::new(), Vec::new());
+        write_capture(&mut raw, &mut index, &mut rtp, receiver, MAX_BYTES).unwrap();
+        assert_eq!(raw, [0, 0, 0, 1, 0x65, 7]);
+        assert!(rtp.is_empty());
+        let index = String::from_utf8(index).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(index.lines().next().unwrap()).unwrap();
+        assert_eq!(frame["pts_us"], 1234);
+        assert_eq!(frame["keyframe"], true);
+        assert_eq!(frame["contiguous"], false);
+        assert_eq!(frame["flags"], "media-bridge");
+    }
 
     #[test]
     fn captures_exact_bytes_and_timestamps_without_writing_partial_frames_at_limit() {

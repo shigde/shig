@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
+mod bridge;
+
 pub struct HangPublisher {
     media: crate::sfu::media::MediaService,
     origin: moq_net::origin::Producer,
     name: String,
     audio: Media,
     video: Media,
-    audio_rx: broadcast::Receiver<std::sync::Arc<rtp::packet::Packet>>,
-    video_rx: broadcast::Receiver<std::sync::Arc<rtp::packet::Packet>>,
+    audio_rx: broadcast::Receiver<crate::sfu::media::RelayRtpPacket>,
+    video_rx: broadcast::Receiver<crate::sfu::media::RelayRtpPacket>,
     video_codec: VideoCodec,
     diagnostics_directory: Option<std::path::PathBuf>,
 }
@@ -75,6 +77,9 @@ impl HangPublisher {
         cancel: CancellationToken,
         ready: oneshot::Sender<RelayResult<()>>,
     ) -> anyhow::Result<()> {
+        if matches!(self.video_codec, VideoCodec::H264) {
+            return self.run_bridge(cancel, ready).await;
+        }
         let config = PipelineConfig {
             video_codec: self.video_codec,
             video_payload_type: self.video.payload_type,
@@ -146,7 +151,7 @@ impl HangPublisher {
         let mut keyframe_check = tokio::time::interval(Duration::from_millis(500));
         keyframe_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let live_keyframes = self.video.purpose == crate::sfu::media::MediaPurpose::STREAM;
-        let period = Duration::from_secs(2);
+        let period = super::video_group::LIVE_KEYFRAME_INTERVAL;
         let mut live_keyframe_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + period, period,
         );
@@ -231,14 +236,14 @@ impl HangPublisher {
                         }
                     }
                     packet = self.audio_rx.recv() => {
-                        MediaPipeline::push(&pipeline.audio, packet.context("Relay audio RTP input lost")?.as_ref())?;
+                        MediaPipeline::push(&pipeline.audio, packet.context("Relay audio RTP input lost")?.packet.as_ref())?;
                     }
                     packet = self.video_rx.recv() => {
                         let packet = packet.context("Relay video RTP input lost")?;
                         if let Some(diagnostics) = diagnostics.as_mut() {
-                            diagnostics.capture_rtp(&packet);
+                            diagnostics.capture_rtp(&packet.packet);
                         }
-                        MediaPipeline::push(&pipeline.video, packet.as_ref())?;
+                        MediaPipeline::push(&pipeline.video, packet.packet.as_ref())?;
                     }
                 }
             }

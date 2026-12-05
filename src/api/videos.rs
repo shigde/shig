@@ -281,10 +281,11 @@ pub async fn start_recording(
     })?;
     check_stream_owner(&pool, &stream, session.principal.id)?;
     let _operation = state.media.recording_operation(&stream).await;
-    if recorded_videos::list(&mut *pool.get()?, &stream, session.principal.id)?
-        .iter()
-        .any(|v| v.status == "recording")
-    {
+    let running = state.media.running_recording(&stream);
+    recorded_videos::reconcile_recordings(
+        &mut *pool.get()?, &stream, session.principal.id, running.as_deref(),
+    )?;
+    if running.is_some() {
         return Err(ApiError::Conflict {
             error_message: "A recording is already running".into(),
         });
@@ -347,6 +348,20 @@ pub async fn stop_recording(
         .recording_operation(&video.source_stream_uuid)
         .await;
     let video = recorded_videos::find(&mut *pool.get()?, &uuid)?;
+    let running = state.media.running_recording(&video.source_stream_uuid);
+    let interrupted = matches!(video.status.as_str(), "recording" | "processing")
+        && running.as_deref() != Some(uuid.as_str());
+    recorded_videos::reconcile_recordings(
+        &mut *pool.get()?, &video.source_stream_uuid, session.principal.id, running.as_deref(),
+    )?;
+    let video = recorded_videos::find(&mut *pool.get()?, &uuid)?;
+    if interrupted {
+        // Return the terminal failed resource so the SDK can leave its Recording state.
+        // This is an interrupted recording, never a successfully finalized replay.
+        return Ok(HttpResponse::Ok().json(Body::new(
+            "Recording interrupted: its worker is no longer running", video,
+        )));
+    }
     if video.status != "recording" {
         return Ok(HttpResponse::Ok().json(Body::new("ok", video)));
     }

@@ -178,11 +178,11 @@ impl Actor for Lobby {
     type Context = Context<Self>;
 
     fn started(&mut self, _ctx: &mut Context<Self>) {
-        log::info!("Lobby actor lobby_id={} is alive", self.id);
+        log::debug!("Lobby actor lobby_id={} is alive", self.id);
     }
 
     fn stopped(&mut self, _ctx: &mut Context<Self>) {
-        log::info!("Lobby actor lobby_id={} is stopped", self.id);
+        log::debug!("Lobby actor lobby_id={} is stopped", self.id);
         self.parent_addr.do_send(LobbyStopped {
             id: self.id.clone(),
         });
@@ -327,7 +327,7 @@ impl Handler<Subscribe> for Lobby {
             SubscribeKind::Answer => vec![],
         };
 
-        log::info!(
+        log::debug!(
             "subscribing Peer peer_id={} has medias medias_len={}",
             peer_id,
             medias.len()
@@ -421,7 +421,7 @@ impl Handler<LeavePeer> for Lobby {
             self.remove_media(media.id);
         }
 
-        log::info!("send shutdown because peer_id={} is leaving lobby", peer_id);
+        log::debug!("send shutdown because peer_id={} is leaving lobby", peer_id);
         peer_add.do_send(PeerLeave);
         Ok(())
     }
@@ -529,7 +529,7 @@ impl Handler<AddMedia> for Lobby {
     type Result = ();
 
     fn handle(&mut self, msg: AddMedia, _ctx: &mut Self::Context) -> Self::Result {
-        log::info!(
+        log::debug!(
             "Handle add Media: peer_id={}, media_id={}, kind={}",
             msg.media.peer_id,
             msg.media.id,
@@ -557,7 +557,7 @@ impl Handler<AddMedia> for Lobby {
                 msg.media.kind
             ),
             None => {
-                log::info!(
+                log::debug!(
                     "add media, peer_id={}, media_id={}, kind={}",
                     msg.media.peer_id,
                     msg.media.id,

@@ -29,7 +29,7 @@ impl ControlDataChannel {
     }
 
     pub async fn send_offer(&mut self, offer: String) -> anyhow::Result<()> {
-        log::info!("signaling offer, peer_id={}", self.id);
+        log::debug!("signaling offer, peer_id={}", self.id);
         let offer_id = self.next_offer_id();
         let msg = SdpMsgData {
             number: offer_id,
@@ -40,7 +40,7 @@ impl ControlDataChannel {
 
     #[allow(dead_code)]
     pub async fn send_answer(&mut self, answer: String, number: u64) -> anyhow::Result<()> {
-        log::info!("signaling answer, peer_id={}", self.id);
+        log::debug!("signaling answer, peer_id={}", self.id);
         let msg = DataChannelMsg::AnswerMsg(SdpMsgData {
             number,
             sdp: answer,
@@ -58,7 +58,7 @@ impl ControlDataChannel {
     }
 
     pub async fn send_mute(&mut self, mid: &str, mute: bool) -> anyhow::Result<()> {
-        log::info!("muting remote media, peer_id={}", self.id);
+        log::debug!("muting remote media, peer_id={}", self.id);
         let msg = DataChannelMsg::MuteMsg(MuteMsgData {
             mid: mid.to_string(),
             mute,

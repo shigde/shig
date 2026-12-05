@@ -8,6 +8,7 @@
 - [WebRTC Bridge mit str0m (Entwurf)](architecture/webrtc-bridge.md)
 - [Demand-driven Batch Polling](architecture/polling.md)
 - [MoQ Relay Architecture](architecture/relay.md)
+- [MediaBridge Server Integration](architecture/media-bridge.md)
 - [SFU Signaling](architecture/sfu/signaling.md)
 - [SFU Signaling Metadata](architecture/sfu/signaling-metadata.md)
 - [SFU RTC Event Synchronization](architecture/sfu/rtc-sync.md)
