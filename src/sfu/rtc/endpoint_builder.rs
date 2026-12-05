@@ -72,10 +72,18 @@ impl EndpointBuilder {
 
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)
             .map_err(|e| RtcError::EndpointBuild(e.to_string()))?;
+        let recovery = Arc::new(super::nack_recovery::NackRecovery::default());
         let registry = if id.as_kind().is_publish() {
             registry.with(
-                rtc::interceptor::Slot::JitterBuffer,
-                rtc::interceptor::JitterBufferBuilder::new().build(),
+                rtc::interceptor::Slot::NackGenerator,
+                rtc::interceptor::NackGeneratorBuilder::new()
+                    .with_max_nacks_per_packet(super::nack_recovery::NACK_ATTEMPTS).build(),
+            ).with(
+                rtc::interceptor::Slot::from(6_500),
+                super::nack_recovery::RecoveryObserver::new(recovery.clone()),
+            ).with(
+                rtc::interceptor::Slot::from(14_000),
+                super::subscriber_pli::SubscriberPli::sender_reports(),
             )
         } else {
             // Application-most: standard interceptors see RTCP before filtering.
@@ -100,11 +108,13 @@ impl EndpointBuilder {
             .await
             .map_err(|e| RtcError::EndpointBuild(e.to_string()))?;
 
-        Ok(Endpoint::new(
+        let mut endpoint = Endpoint::new(
             id,
             Arc::new(peer_connection),
             lease,
             handler.ice_gathering_events(),
-        ))
+        );
+        endpoint.nack_recovery = recovery;
+        Ok(endpoint)
     }
 }

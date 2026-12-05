@@ -21,6 +21,7 @@ struct ActiveRecording {
     video_uuid: String,
     stop: tokio_util::sync::CancellationToken,
     result: tokio::sync::watch::Receiver<Option<Result<u64, String>>>,
+    worker: Arc<tokio::task::JoinHandle<()>>,
 }
 impl Default for MediaService {
     fn default() -> Self {
@@ -44,6 +45,13 @@ impl MediaService {
     pub fn storage_directory(&self) -> &Path {
         &self.root
     }
+    /// Call under recording_operation when coordinating database transitions.
+    /// A persisted status or an unfulfilled result channel is not proof of liveness.
+    pub fn running_recording(&self, stream: &str) -> Option<String> {
+        self.recordings.lock().unwrap().get(stream)
+            .filter(|active| !active.worker.is_finished())
+            .map(|active| active.video_uuid.clone())
+    }
     pub async fn wait_recording_ready(&self, source: moq_mux::Source) -> anyhow::Result<()> {
         super::hls_writer::HlsWriter::prepare(source).await?;
         Ok(())
@@ -65,7 +73,8 @@ impl MediaService {
         let (status, duration_ms, error) = match result {
             Some(Ok(duration)) => ("ready", duration, None),
             Some(Err(error)) => ("failed", 0, Some(error)),
-            None if active.is_some() => ("recording", 0, None),
+            None if active.as_ref().is_some_and(|active| !active.worker.is_finished()) => ("recording", 0, None),
+            None if active.is_some() => ("failed", 0, Some("Recording worker ended without reporting a result".into())),
             None => ("empty", 0, None),
         };
         Ok(Recording {
@@ -108,42 +117,29 @@ impl MediaService {
         if !self.live.lock().unwrap().contains(stream) {
             bail!("Stream is not live");
         }
-        if self
-            .recordings
-            .lock()
-            .unwrap()
-            .get(stream)
-            .is_some_and(|a| a.result.borrow().is_none())
-        {
+        if self.running_recording(stream).is_some() {
             bail!("A recording is already running");
         }
         let writer = super::hls_writer::HlsWriter::open(source, self.root.join(video)).await?;
         let stop = tokio_util::sync::CancellationToken::new();
         let (finished, result) = tokio::sync::watch::channel(None);
-        self.recordings.lock().unwrap().insert(
-            stream.into(),
-            ActiveRecording {
-                video_uuid: video.to_owned(),
-                stop: stop.clone(),
-                result,
-            },
-        );
-        let video = video.to_owned();
-        tokio::spawn(async move {
-            let outcome = writer.run(stop).await.map_err(|error| format!("{error:#}"));
+        let worker_video = video.to_owned();
+        let worker_stop = stop.clone();
+        let worker = tokio::spawn(async move {
+            let outcome = writer.run(worker_stop).await.map_err(|error| format!("{error:#}"));
             // Persist completion also when the source ends without a Stop HTTP request.
             let persisted = tokio::task::spawn_blocking(move || -> Result<u64, String> {
                 let mut conn = pool.get().map_err(|e| e.to_string())?;
                 match outcome {
                     Ok(duration) => {
-                        crate::db::recorded_videos::recording_stopped(&mut conn, &video)
+                        crate::db::recorded_videos::recording_stopped(&mut conn, &worker_video)
                             .map_err(|e| e.to_string())?;
-                        crate::db::recorded_videos::recording_ready(&mut conn, &video, duration)
+                        crate::db::recorded_videos::recording_ready(&mut conn, &worker_video, duration)
                             .map_err(|e| e.to_string())?;
                         Ok(duration)
                     }
                     Err(error) => {
-                        crate::db::recorded_videos::recording_failed(&mut conn, &video, &error)
+                        crate::db::recorded_videos::recording_failed(&mut conn, &worker_video, &error)
                             .map_err(|e| e.to_string())?;
                         Err(error)
                     }
@@ -156,6 +152,10 @@ impl MediaService {
             }
             let _ = finished.send(Some(persisted));
         });
+        self.recordings.lock().unwrap().insert(
+            stream.into(),
+            ActiveRecording { video_uuid: video.to_owned(), stop, result, worker: Arc::new(worker) },
+        );
         Ok(())
     }
     pub async fn stop(&self, stream: &str) -> anyhow::Result<Recording> {
@@ -167,6 +167,9 @@ impl MediaService {
                 if let Some(result) = result {
                     result.map_err(anyhow::Error::msg)?;
                     break;
+                }
+                if active.worker.is_finished() {
+                    bail!("Recording worker ended without reporting a result");
                 }
                 active
                     .result
@@ -184,7 +187,7 @@ impl MediaService {
             .lock()
             .unwrap()
             .values()
-            .any(|active| active.video_uuid == id && active.result.borrow().is_none())
+            .any(|active| active.video_uuid == id && !active.worker.is_finished())
         {
             bail!("Stop the recording before deleting it");
         }

@@ -4,8 +4,8 @@
 //! implementations, adapted to Shig's RTP types without a str0m dependency.
 //! H.264 and Opus payload depacketizers are available independently of str0m.
 //! Receive buffering, frame-count-based output and timeout-based output are
-//! available, including caller-supplied recovery deadlines. Server integration
-//! and RTT/NACK-based deadline calculation are not implemented yet.
+//! available, including caller-supplied recovery deadlines. The server uses this
+//! crate for H.264/Opus; the server supplies NACK-aware video recovery deadlines.
 
 mod buffer_rx;
 mod counter;
@@ -40,6 +40,14 @@ pub enum CodecExtra {
 /// Callers use a fresh output vector and metadata value for each frame.
 /// Implementations may retain fragment state between payloads.
 pub trait Depacketizer: std::fmt::Debug {
+    /// Clears per-frame fragment state before assembling a new candidate.
+    fn reset_frame(&mut self) {}
+
+    /// Validates that assembly ended without an unfinished codec fragment.
+    fn finish_frame(&mut self) -> Result<(), PacketError> {
+        Ok(())
+    }
+
     /// Estimates output capacity for the combined payload size.
     fn out_size_hint(&self, packets_size: usize) -> Option<usize>;
 

@@ -1,5 +1,9 @@
 use std::time::{Duration, Instant};
 
+// Periodic refresh for the composed stream only. Startup and loss recovery
+// keep their independent requests and shared PLI rate limit.
+pub(super) const LIVE_KEYFRAME_INTERVAL: Duration = Duration::from_secs(4);
+
 // A browser need not produce periodic keyframes on its own. Ask before a GOP
 // can grow into moq-net's bounded group cache; only real keyframes split video.
 #[derive(Default)]

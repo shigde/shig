@@ -43,7 +43,8 @@ automatically synchronized or directly comparable across streams.
 These input/output types are available in `src/frame.rs`. Packet insertion is
 implemented in `src/buffer_rx.rs`, together with candidate detection and
 frame-count-based, timeout-based and external-deadline-based extraction. RTT/NACK
-deadline calculation and server integration are not implemented yet. The RTP header and sender report
+deadline calculation is not integrated yet. The server uses this path for H.264/Opus.
+The RTP header and sender report
 reuse `rtc-rtp` and `rtc-rtcp` version 0.21.1, matching the server dependencies.
 
 ## Detecting frame candidates: `frame_candidates()`
@@ -413,7 +414,7 @@ Before the first accepted report, `map()` returns `None`. A newer report may
 change the correlation; this component does not clamp or smooth the result.
 Choosing a shared playback origin and startup/transition behavior is handled by
 `PlaybackClock`, described below. Sender-clock drift estimation is not implemented.
-The server pipeline is not connected to these components yet.
+The H.264/Opus server path now uses these components; see the server integration section below.
 
 ## Shared playback timeline
 
@@ -457,4 +458,18 @@ keeps the session on arrival-based timing; a single track also stays on that
 rebased RTP timeline because there is no cross-track alignment to correct.
 Unknown SSRCs, clock-rate mismatches and unrepresentable media times return
 `None` without changing state. Use a fresh clock for a changed stream set or
-restarted clock domain. Server integration remains a separate step.
+restarted clock domain.
+
+## Server integration
+
+The server now connects H.264/Opus RTP input to MediaBridge and passes compressed
+frames directly into `moq-mux`. It schedules a 50 ms reorder timeout, maps shared
+playback time and delivers RTCP Sender Reports to the application. Other video
+codecs retain GStreamer. Adaptive RTT/NACK recovery deadlines are not connected;
+NACK generation remains in the existing WebRTC interceptors.
+
+Pure RTP padding is tracked for sequence continuity without being decoded.
+At each frame candidate, H.264 fragment state is reset, and an unfinished FU at
+the frame boundary fails finalization rather than leaking into the next frame.
+See [MediaBridge Server Integration](../../../doc/architecture/media-bridge.md)
+for admission, parameter sets, lifecycle, diagnostics and deployment limitations.

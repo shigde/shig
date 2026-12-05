@@ -2,7 +2,7 @@
 
 ## Receive Delivery Diagnostics
 
-`RTP receive delivery` logs once per second at DEBUG per source track and SSRC, immediately after `TrackRemote::poll()` delivers RTP and before relay or subscriber forwarding. This measures application delivery after both the jitterbuffer and the internal TrackRemote event queue; it cannot isolate jitterbuffer residence time.
+`RTP receive delivery` logs once per second at DEBUG per source track and SSRC, immediately after `TrackRemote::poll()` delivers RTP and before relay or subscriber forwarding. This measures application delivery after the interceptors and internal TrackRemote event queue. The receive jitterbuffer is no longer registered.
 
 - `packets`: delivered packets in this window, including late or duplicate packets.
 - `delivery_gap_max_ms`: largest interval between consecutive deliveries, including across reporting boundaries. It is recorded when the next packet arrives; a completely silent window reports zero packets.
@@ -14,7 +14,7 @@
 - `missing_aged_out`: unresolved gaps removed from the bounded 4096-sequence tracking window or cleared after a discontinuity; this is not proof of network loss.
 - `sequence_discontinuities`: forward jumps larger than the tracking window, treated as ambiguous restarts/jumps instead of thousands of missing packets.
 
-Sequence comparisons handle 16-bit wraparound. Counters reset per report, while sequence tracking and the previous delivery timestamp persist. Measurement does not change jitterbuffer parameters or packet forwarding.
+Sequence comparisons handle 16-bit wraparound. Counters reset per report, while sequence tracking and the previous delivery timestamp persist. Measurement does not change packet forwarding.
 
 ## Subscriber Queue Diagnostics
 

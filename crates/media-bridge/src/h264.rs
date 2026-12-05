@@ -34,6 +34,17 @@ pub struct H264Depacketizer {
 }
 
 impl Depacketizer for H264Depacketizer {
+    fn reset_frame(&mut self) {
+        self.fua_buffer = None;
+    }
+
+    fn finish_frame(&mut self) -> Result<(), PacketError> {
+        if self.fua_buffer.take().is_some() {
+            return Err(PacketError::IncompleteH264Fragment);
+        }
+        Ok(())
+    }
+
     fn out_size_hint(&self, packets_size: usize) -> Option<usize> {
         // Roughly account for Annex B start codes or AVC length prefixes.
         let estimated_packets = (packets_size / 1200).saturating_add(1);

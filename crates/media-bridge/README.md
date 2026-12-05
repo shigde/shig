@@ -25,8 +25,10 @@ and bounds waiting across gaps. `poll_timeout(timeout)` provides the next wakeup
 deadline without spawning a timer. `recovery_candidate()` identifies the range
 preceding a tail-ended candidate; `pop_with_recovery(now, deadline)` accepts an
 external recovery deadline instead of a local timeout. RTT/NACK-based deadline
-calculation and server integration are not implemented yet. No timeout value is
-selected by the crate.
+calculation belongs to the caller, not this crate. No timeout value is selected by the crate.
+The server selects MediaBridge for H.264/Opus with NACK-aware video recovery
+and a separate 50 ms audio timeout; other
+video codecs keep GStreamer. See [Server Integration](../../doc/architecture/media-bridge.md).
 
 `src/frame.rs` defines the receive-buffer input/output containers using the
 server's existing RTP header and RTCP sender report types. Extended sequence
@@ -45,9 +47,9 @@ valid sender report, it switches to their common sender clock without rewinding
 output. Forward steps exceeding 20 ms are deferred until a caller-provided group
 boundary. It returns transition flags; group handling remains the caller's task.
 
-Original str0m files, including their embedded tests, remain unchanged in
-`upstream/str0m/src/packet/` as review material. See [UPSTREAM.md](UPSTREAM.md)
-for provenance, the extraction status and review order.
+The original str0m comparison snapshots have been removed. The active adapted
+implementations and their tests live in `src/`. See [UPSTREAM.md](UPSTREAM.md)
+for source provenance and adaptation details.
 
 Run the active module's tests with `cargo test --offline -p media-bridge` from
 the server workspace.

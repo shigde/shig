@@ -103,6 +103,15 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
     /// At capacity, retain the newest 4,096 packets by sequence number. This
     /// method does not assemble frames or request missing packets.
     pub fn push(&mut self, meta: RtpMeta, data: impl Into<Arc<[u8]>>) {
+        self.push_entry(meta, data.into(), false);
+    }
+
+    /// Records a pure RTP padding packet for sequence continuity, not media output.
+    pub fn push_padding(&mut self, meta: RtpMeta) {
+        self.push_entry(meta, Arc::from([]), true);
+    }
+
+    fn push_entry(&mut self, meta: RtpMeta, data: Arc<[u8]>, padding: bool) {
         if self.hold_back > 0 && self.last_processed.is_some_and(|last| meta.seq_no <= last) {
             return;
         }
@@ -122,9 +131,8 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
             index -= 1;
         }
 
-        let data = data.into();
-        let head = self.depack.is_partition_head(&data);
-        let tail = self.depack.is_partition_tail(meta.header.marker, &data);
+        let head = !padding && self.depack.is_partition_head(&data);
+        let tail = !padding && self.depack.is_partition_tail(meta.header.marker, &data);
         self.queue.insert(
             index,
             Entry {
@@ -152,6 +160,16 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
         let mut first_received = None;
 
         for (index, entry) in self.queue.iter().enumerate() {
+            if entry.data.is_empty() && !entry.head && !entry.tail {
+                if start.is_some()
+                    && self.queue[index - 1].meta.seq_no.0.checked_add(1)
+                        != Some(entry.meta.seq_no.0)
+                {
+                    start = None;
+                    first_received = None;
+                }
+                continue;
+            }
             if let Some(first) = start {
                 let previous = &self.queue[index - 1];
                 let consecutive =
@@ -298,26 +316,48 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
                     })
                     .expect("candidate starts in queue")
             });
-        if next_complete == 0 {
+        let first_media = self
+            .queue
+            .iter()
+            .position(|entry| !entry.data.is_empty() || entry.head || entry.tail)?;
+        if first_media >= next_complete {
             return None;
         }
-        let time = self.queue.front()?.meta.time;
-        let end = (1..next_complete)
+        let time = self.queue[first_media].meta.time;
+        let end = (first_media + 1..next_complete)
             .find(|&index| self.queue[index].meta.time != time)
             .unwrap_or(next_complete);
         let received = self
             .queue
-            .range(..end)
+            .range(first_media..end)
             .map(|entry| entry.meta.received)
             .min()?;
         Some((end, received))
     }
 
     fn follows_last(&self, first: SeqNo) -> bool {
-        !self.last_expired
-            && self
-                .last_processed
-                .is_none_or(|last| last.0.checked_add(1) == Some(first.0))
+        if self.last_expired {
+            return false;
+        }
+        let Some(last) = self.last_processed else {
+            return true;
+        };
+        let mut expected = last.0.checked_add(1);
+        for entry in self
+            .queue
+            .iter()
+            .take_while(|entry| entry.meta.seq_no < first)
+        {
+            if expected != Some(entry.meta.seq_no.0)
+                || !entry.data.is_empty()
+                || entry.head
+                || entry.tail
+            {
+                return false;
+            }
+            expected = entry.meta.seq_no.0.checked_add(1);
+        }
+        expected == Some(first.0)
     }
 
     fn discard_expired(&mut self, end: usize) {
@@ -387,12 +427,16 @@ impl<D: Depacketizer> DepacketizingBuffer<D> {
             .unwrap_or_default();
         let mut codec_extra = CodecExtra::None;
         let mut meta = Vec::with_capacity(stop - start + 1);
+        self.depack.reset_frame();
         let result = (|| {
             for entry in self.queue.range(start..=stop) {
-                self.depack
-                    .depacketize(&entry.data, &mut data, &mut codec_extra)?;
+                if !entry.data.is_empty() || entry.head || entry.tail {
+                    self.depack
+                        .depacketize(&entry.data, &mut data, &mut codec_extra)?;
+                }
                 meta.push(entry.meta.clone());
             }
+            self.depack.finish_frame()?;
             Ok(Depacketized {
                 time: candidate.time,
                 contiguous,
@@ -1003,5 +1047,43 @@ mod tests {
         let output = buffer.pop_with_recovery(base, None).unwrap().unwrap();
         assert_eq!(output.data, [3]);
         assert!(!output.contiguous);
+    }
+
+    #[test]
+    fn padding_between_and_inside_frames_preserves_sequence_continuity() {
+        let base = Instant::now();
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        buffer.push(video_meta(100, 90_000, true), vec![0x61, 1]);
+        buffer.pop().unwrap().unwrap();
+        buffer.push_padding(video_meta(101, 123, true));
+        buffer.push(video_meta(102, 93_000, false), vec![0x7c, 0x81, 2]);
+        buffer.push_padding(video_meta(103, 456, true));
+        buffer.push(video_meta(104, 93_000, true), vec![0x7c, 0x41, 3]);
+        let output = buffer
+            .pop_with_timeout(base + Duration::from_secs(1), Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.data, [0, 0, 0, 1, 0x61, 2, 3]);
+        assert!(output.contiguous);
+        buffer.push_padding(video_meta(105, 0, true));
+        assert_eq!(buffer.poll_timeout(Duration::from_millis(50)), None);
+        assert!(buffer.pop().is_none());
+    }
+
+    #[test]
+    fn missing_fu_end_cannot_contaminate_next_keyframe() {
+        let mut buffer = DepacketizingBuffer::new(H264Depacketizer::default(), 3);
+        // RTP marker ends this frame, but its NAL fragment never ended.
+        buffer.push(video_meta(100, 90_000, true), vec![0x7c, 0x85, 99]);
+        assert!(matches!(
+            buffer.pop(),
+            Some(Err(PacketError::IncompleteH264Fragment))
+        ));
+        buffer.push(video_meta(101, 93_000, false), vec![0x7c, 0x85, 1]);
+        buffer.push(video_meta(102, 93_000, true), vec![0x7c, 0x45, 2]);
+        assert_eq!(
+            buffer.pop().unwrap().unwrap().data,
+            [0, 0, 0, 1, 0x65, 1, 2]
+        );
     }
 }

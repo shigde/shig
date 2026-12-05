@@ -84,10 +84,13 @@ impl PublishEndpoint {
             track_info.mid
         );
 
+        let recovery = self.endpoint.nack_recovery.clone();
+        let connection = self.endpoint.peer_connection.clone();
         tokio::spawn(async move {
             let mut media: Option<Media> = None;
             let (relay_rtp_tx, _relay_rtp_rx) = broadcast::channel(8192);
             let mut diagnostics = super::receive_diagnostics::TrackDiagnostics::new();
+            let mut sender_reports = std::collections::HashMap::new();
             let mut report = tokio::time::interval_at(
                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                 std::time::Duration::from_secs(1),
@@ -100,6 +103,14 @@ impl PublishEndpoint {
                     tokio::select! {
                         biased;
                         _ = report.tick() => {
+                            if kind == RtpCodecType::Video && relay_rtp_tx.receiver_count() > 1 {
+                                let stats = connection.get_stats(std::time::Instant::now(), webrtc::peer_connection::StatsSelector::None).await;
+                                for entry in stats.iter() {
+                                    if let webrtc::peer_connection::RTCStatsReportEntry::IceCandidatePair(pair) = entry {
+                                        if pair.nominated { recovery.set_rtt(pair.current_round_trip_time); }
+                                    }
+                                }
+                            }
                             if let Some(media) = &media {
                                 for (ssrc, stats) in &mut diagnostics {
                                     stats.report(&media.id, *ssrc);
@@ -112,6 +123,7 @@ impl PublishEndpoint {
                 let Some(event) = event else { break; };
                 match event {
                     TrackRemoteEvent::OnRtpPacket(packet) => {
+                        let received = std::time::Instant::now();
                         diagnostics.entry(packet.header.ssrc).or_default().observe(
                             packet.header.sequence_number, std::time::Instant::now(),
                         );
@@ -120,7 +132,7 @@ impl PublishEndpoint {
                                 .codec(packet.header.ssrc)
                                 .await
                                 .unwrap_or_else(RTCRtpCodec::default);
-                            let source_media = Media::new(
+                            let mut source_media = Media::new(
                                 peer_id.clone(),
                                 track_info.mid.clone(),
                                 track_id.clone(),
@@ -136,6 +148,7 @@ impl PublishEndpoint {
                                 track_info.info.clone(),
                                 packet.header.payload_type,
                             );
+                            source_media.nack_recovery = recovery.clone();
                             lobby_addr.do_send(AddMedia {
                                 media: source_media.clone(),
                             });
@@ -143,8 +156,19 @@ impl PublishEndpoint {
                         }
 
                         if let Some(media) = &media {
-                            let _ = media.relay_rtp_tx.send(Arc::new(packet.clone()));
+                            let _ = media.relay_rtp_tx.send(crate::sfu::media::RelayRtpPacket {
+                                sender_report: sender_reports.get(&packet.header.ssrc).cloned(),
+                                packet: Arc::new(packet.clone()),
+                                received,
+                            });
                             media.forward_rtp(packet);
+                        }
+                    }
+                    TrackRemoteEvent::OnRtcpPacket(packets) => {
+                        for packet in packets {
+                            if let Some(report) = packet.as_any().downcast_ref::<rtcp::sender_report::SenderReport>() {
+                                sender_reports.insert(report.ssrc, Arc::new(report.clone()));
+                            }
                         }
                     }
                     TrackRemoteEvent::OnEnded | TrackRemoteEvent::OnError => {

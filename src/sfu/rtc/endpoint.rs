@@ -10,6 +10,7 @@ use webrtc::peer_connection::{PeerConnection, RTCIceGatheringState, RTCSessionDe
 pub struct Endpoint {
     pub id: EndpointId,
     pub peer_connection: Arc<dyn PeerConnection>,
+    pub(crate) nack_recovery: Arc<super::nack_recovery::NackRecovery>,
     ice_gathering_events: IceGatheringEvents,
     _port_lease: PortLease,
 }
@@ -24,6 +25,7 @@ impl Endpoint {
         Self {
             id,
             peer_connection,
+            nack_recovery: Arc::default(),
             ice_gathering_events,
             _port_lease: port_lease,
         }

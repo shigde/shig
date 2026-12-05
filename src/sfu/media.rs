@@ -35,7 +35,14 @@ pub use recording::Recording;
 mod router_test;
 
 pub(crate) type RtpCodecType = RtpCodecKind;
-pub(crate) type RelayRtpChannel = broadcast::Sender<Arc<Packet>>;
+#[derive(Clone, Debug)]
+pub(crate) struct RelayRtpPacket {
+    pub packet: Arc<Packet>,
+    pub received: std::time::Instant,
+    pub sender_report: Option<Arc<rtcp::sender_report::SenderReport>>,
+}
+
+pub(crate) type RelayRtpChannel = broadcast::Sender<RelayRtpPacket>;
 
 #[derive(Clone)]
 pub(crate) struct ForwardTarget {
@@ -92,6 +99,7 @@ impl ForwardTarget {
  */
 #[derive(Clone)]
 pub struct Media {
+    pub(crate) nack_recovery: Arc<crate::sfu::rtc::nack_recovery::NackRecovery>,
     pub id: MediaId,
     pub peer_id: PeerId,
     // The MID is the unique identifier of the incoming source media track.
@@ -143,6 +151,7 @@ impl Media {
     ) -> Self {
         Self {
             id: MediaId::from(peer_id.clone()),
+            nack_recovery: Arc::default(),
             mid,
             src_track_id,
             src_stream_id,

@@ -1,6 +1,8 @@
 # Relay Architecture
 
-The stream owner mixes guest and local video/audio in the browser and publishes the composed stream through WebRTC. GStreamer depayloads its RTP packets in the Shig process. `moq-mux` publishes the compressed frames directly into the embedded relay origin. There is no FFmpeg process, local UDP forwarding, fMP4 intermediate, or second QUIC publishing connection.
+The stream owner mixes guest and local video/audio in the browser and publishes the composed stream through WebRTC. H.264/Opus uses MediaBridge for RTP ordering, frame assembly and shared audio/video timing. Other supported video codecs use the GStreamer compatibility path. Both publish compressed frames through `moq-mux` directly into the embedded relay origin. There is no second WebRTC connection or QUIC publishing connection.
+
+See [MediaBridge Server Integration](media-bridge.md) for the native path, timing policy, tests and current limitations. The pipeline sections below describe the GStreamer compatibility path.
 
 ## Components
 
@@ -35,7 +37,7 @@ Both paths use a 50 ms RTP jitter buffer. The appsrc arrival timestamps share th
 
 The publisher requests a video keyframe after startup. Delta frames are withheld until GStreamer marks a complete keyframe. A discontinuity after startup resets this gate and requests another keyframe. `moq-mux` creates video groups at keyframes; audio groups are explicitly closed after each Opus frame so late viewers do not subscribe to an unbounded audio group.
 
-Browsers are not assumed to generate periodic video keyframes. A check runs every 500 ms, as well as when video frames arrive. The target group duration is two seconds, with 500 ms of initial reaction reserve. The time from the first outstanding PLI to the received keyframe updates this reserve to twice the measured response, bounded between 500 ms and five seconds. Up to one second of that reserve advances the duration trigger; the full reserve is used with the group's average byte/frame growth to predict reaching 75% of moq-net's 32 MiB or 8192-frame limit. An actual keyframe resets the group counters. Unanswered requests, including startup requests without incoming frames, are retried at most once per second. Delta frames never start a new group. These requests reduce the risk of hitting the hard limit; an encoder that ignores PLI or a sudden bitrate burst can still exceed it. Video write errors include the group's frame and payload-byte counts; audio errors are labeled separately.
+Browsers are not assumed to generate periodic video keyframes. The composed livestream has a four-second periodic PLI interval, shared by native and compatibility relay paths; participant tracks do not get this timer. Startup, subscription and recovery requests remain independent. Cache protection is checked every 500 ms and when video frames arrive. The time from the first outstanding request to its keyframe sets a response reserve of twice the observed delay, bounded between 500 ms and five seconds. Average group growth plus that reserve predicts reaching 75% of the library's byte or frame limit. Actual keyframes reset counters. Startup/cache-protection retries are limited to once per second and all requests share the source PLI gate. Delta frames never start video groups. The longer periodic interval reduces forced refreshes but can lengthen video groups and HLS segments. An encoder that ignores PLI or a sudden bitrate burst can still hit a hard limit.
 
 ## Buffer Ownership and Limits
 

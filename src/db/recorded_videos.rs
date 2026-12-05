@@ -190,6 +190,83 @@ pub fn recording_failed(
     .execute(conn)?;
     find(conn, uuid)
 }
+
+/// Called under the stream's recording-operation lock using actual task liveness.
+/// Preserve finished videos and every file; only repair orphaned transient states.
+pub fn reconcile_recordings(
+    conn: &mut PgConnection,
+    stream: &str,
+    owner: i32,
+    running_video: Option<&str>,
+) -> Result<usize, ApiError> {
+    let interrupted = diesel::sql_query(
+        "UPDATE recorded_videos SET status='failed',
+         error='Recording interrupted: its worker is no longer running',
+         ended_at=COALESCE(ended_at,now()), published_at=NULL
+         WHERE source_stream_uuid=$1 AND user_id=$2
+         AND status IN ('recording','processing')
+         AND ($3::text IS NULL OR uuid<>$3)",
+    )
+    .bind::<Text, _>(stream)
+    .bind::<Integer, _>(owner)
+    .bind::<Nullable<Text>, _>(running_video)
+    .execute(conn)?;
+    if interrupted > 0 {
+        log::warn!("Marked {interrupted} interrupted recordings as failed, stream_uuid={stream}");
+    }
+    Ok(interrupted)
+}
+
+#[cfg(test)]
+mod worker_reconciliation_tests {
+    use super::*;
+    use diesel::connection::SimpleConnection;
+
+    #[test]
+    #[ignore = "Requires SHIG_MIGRATION_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
+    fn repairs_only_orphaned_states_and_never_touches_ready_or_live_recordings() {
+        let url = std::env::var("SHIG_MIGRATION_TEST_DATABASE_URL").unwrap();
+        let mut conn = PgConnection::establish(&url).unwrap();
+        conn.test_transaction::<_, ApiError, _>(|conn| {
+            conn.batch_execute("CREATE TEMP TABLE recorded_videos (
+                uuid text PRIMARY KEY, source_stream_uuid text, user_id integer,
+                status text, error text, ended_at timestamp, published_at timestamp
+            ) ON COMMIT DROP;
+            INSERT INTO recorded_videos (uuid,source_stream_uuid,user_id,status) VALUES
+                ('live','stream',1,'recording'), ('orphan','stream',1,'recording'),
+                ('preparing','stream',1,'pending'), ('finalizing','stream',1,'processing'),
+                ('ready','stream',1,'ready'), ('other-stream','other',1,'recording'),
+                ('other-owner','stream',2,'recording');")?;
+            assert_eq!(reconcile_recordings(conn, "stream", 1, Some("live"))?, 2);
+            #[derive(QueryableByName)]
+            struct State {
+                #[diesel(sql_type = Text)] status: String,
+                #[diesel(sql_type = Nullable<Text>)] error: Option<String>,
+            }
+            let status = |conn: &mut PgConnection, id: &str| -> State {
+                diesel::sql_query("SELECT status,error FROM recorded_videos WHERE uuid=$1")
+                    .bind::<Text,_>(id).get_result(conn).unwrap()
+            };
+            for id in ["orphan", "finalizing"] {
+                let result = status(conn, id);
+                assert_eq!(result.status, "failed");
+                assert!(result.error.unwrap().contains("interrupted"));
+            }
+            for id in ["live", "other-stream", "other-owner"] {
+                assert_eq!(status(conn, id).status, "recording");
+            }
+            assert_eq!(status(conn, "ready").status, "ready");
+            assert_eq!(status(conn, "preparing").status, "pending");
+            assert_eq!(reconcile_recordings(conn, "stream", 1, Some("live"))?, 0);
+            // A fresh server has no handle, even if the previous DB status survived.
+            assert_eq!(reconcile_recordings(conn, "stream", 1, None)?, 1);
+            assert_eq!(status(conn, "live").status, "failed");
+            assert_eq!(status(conn, "ready").status, "ready");
+            Ok(())
+        });
+    }
+}
+
 pub fn recording_stopped(conn: &mut PgConnection, uuid: &str) -> Result<RecordedVideo, ApiError> {
     diesel::sql_query("UPDATE recorded_videos SET status='processing', ended_at=now() WHERE uuid=$1 AND status='recording'")
         .bind::<Text,_>(uuid).execute(conn)?;

@@ -60,6 +60,29 @@ impl RtpCounterExtender {
             },
         ))
     }
+
+    /// Extends only the sequence number of a pure padding packet.
+    ///
+    /// Padding has no media sample: its wire timestamp must not initialize or
+    /// advance the media clock. The returned time is the last media reference
+    /// (or zero before any media); it is bookkeeping for `push_padding()` only.
+    pub fn extend_padding(&mut self, sequence_number: u16) -> Option<(SeqNo, MediaTime)> {
+        let seq = extend_u16(self.max_seq, sequence_number);
+        if self
+            .max_seq
+            .is_some_and(|previous| previous.abs_diff(seq) > (1 << 15))
+        {
+            return None;
+        }
+        self.max_seq = Some(self.max_seq.map_or(seq, |previous| previous.max(seq)));
+        Some((
+            SeqNo(seq),
+            MediaTime {
+                ticks: self.max_time.unwrap_or(0),
+                clock_rate: self.clock_rate,
+            },
+        ))
+    }
 }
 
 macro_rules! mk_extend {
@@ -289,5 +312,19 @@ mod tests {
         let next = buffer.pop().unwrap().unwrap();
         assert_eq!(next.time.ticks, 1_u64 << 32);
         assert!(next.contiguous);
+    }
+
+    #[test]
+    fn padding_does_not_initialize_or_advance_media_timestamp() {
+        let mut extender = extender();
+        assert_eq!(extender.extend_padding(100).unwrap().0, SeqNo(100));
+        assert!(extender.max_time.is_none());
+        let (_, time) = extender.extend(&header(101, u32::MAX)).unwrap();
+        assert_eq!(time.ticks, u32::MAX as u64);
+        assert_eq!(extender.extend_padding(102).unwrap().1, time);
+        assert_eq!(
+            extender.extend(&header(103, 0)).unwrap().1.ticks,
+            1_u64 << 32
+        );
     }
 }

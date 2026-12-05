@@ -1,5 +1,67 @@
 use super::*;
 
+fn tracked_worker(service: &MediaService, stream: &str, worker: tokio::task::JoinHandle<()>)
+    -> tokio::sync::watch::Sender<Option<Result<u64, String>>> {
+    let (sender, result) = tokio::sync::watch::channel(None);
+    service.recordings.lock().unwrap().insert(stream.into(), ActiveRecording {
+        video_uuid: uuid::Uuid::new_v4().to_string(),
+        stop: tokio_util::sync::CancellationToken::new(),
+        result,
+        worker: Arc::new(worker),
+    });
+    sender
+}
+
+#[tokio::test]
+async fn live_worker_blocks_replacement_even_without_any_result() {
+    let service = MediaService::default();
+    let stream = uuid::Uuid::new_v4().to_string();
+    let _sender = tracked_worker(&service, &stream, tokio::spawn(std::future::pending()));
+    let video = service.running_recording(&stream).unwrap();
+    assert_eq!(service.status(&stream).await.unwrap().status, "recording");
+    assert!(service.delete_recording_files(&video).await.is_err());
+    service.recordings.lock().unwrap()[&stream].worker.abort();
+}
+
+#[tokio::test]
+async fn aborted_or_panicked_worker_does_not_remain_recording_when_result_is_missing() {
+    for panic in [false, true] {
+        let service = MediaService::default();
+        let stream = uuid::Uuid::new_v4().to_string();
+        let worker = tokio::spawn(async move {
+            if panic { panic!("simulated recorder failure"); }
+            std::future::pending::<()>().await;
+        });
+        // Keep the sender open: task completion itself must be detected.
+        let _sender = tracked_worker(&service, &stream, worker);
+        let active = service.recordings.lock().unwrap()[&stream].clone();
+        if !panic { active.worker.abort(); }
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !active.worker.is_finished() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(service.running_recording(&stream).is_none());
+        assert!(active.result.borrow().is_none());
+        assert_eq!(service.status(&stream).await.unwrap().status, "failed");
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), service.stop(&stream))
+            .await.unwrap().is_err());
+    }
+}
+
+#[tokio::test]
+async fn successful_task_keeps_its_completed_result_and_absent_task_is_not_running() {
+    let service = MediaService::default();
+    let stream = uuid::Uuid::new_v4().to_string();
+    assert!(service.running_recording(&stream).is_none());
+    let sender = tracked_worker(&service, &stream, tokio::spawn(async {}));
+    sender.send(Some(Ok(12000))).unwrap();
+    let active = service.recordings.lock().unwrap()[&stream].clone();
+    while !active.worker.is_finished() { tokio::task::yield_now().await; }
+    assert!(service.running_recording(&stream).is_none());
+    let status = service.stop(&stream).await.unwrap();
+    assert_eq!(status.status, "ready");
+    assert_eq!(status.duration_ms, 12000);
+}
+
 #[tokio::test]
 async fn legacy_recording_start_requires_the_recorded_video_endpoint() {
     let service = MediaService::default();

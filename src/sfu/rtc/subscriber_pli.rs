@@ -1,4 +1,4 @@
-//! Deliver client keyframe requests after the standard RTCP interceptors have run.
+//! Deliver selected application RTCP after the standard interceptors have run.
 use rtc::interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket};
 use rtc::sansio::Protocol;
 use rtc::shared::error::Error;
@@ -7,8 +7,15 @@ use std::{collections::VecDeque, time::Instant};
 
 #[derive(Default)]
 pub(crate) struct SubscriberPli {
+    sender_reports: bool,
     reads: VecDeque<TaggedPacket>,
     writes: VecDeque<TaggedPacket>,
+}
+
+impl SubscriberPli {
+    pub fn sender_reports() -> Self {
+        Self { sender_reports: true, ..Default::default() }
+    }
 }
 
 pub(crate) fn requests_ssrc(packets: &[Box<dyn rtcp::Packet>], ssrc: u32) -> bool {
@@ -25,7 +32,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SubscriberPli {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Error> {
         if let Packet::Rtcp(packets) = &mut msg.message.packet {
-            packets.retain(|packet| packet.as_any().is::<PictureLossIndication>());
+            packets.retain(|packet| if self.sender_reports {
+                packet.as_any().is::<rtcp::sender_report::SenderReport>()
+            } else {
+                packet.as_any().is::<PictureLossIndication>()
+            });
             if packets.is_empty() { return Ok(()); }
             msg.message.add(Attribute::DeliverToApplication);
         }
@@ -90,5 +101,21 @@ mod tests {
         assert!(!output.message.has(&Attribute::DeliverToApplication));
         let Packet::Rtcp(packets) = output.message.packet else { panic!("expected RTCP"); };
         assert!(packets[0].as_any().is::<ReceiverReport>());
+    }
+
+    #[test]
+    fn publisher_delivers_sender_reports_after_standard_processing() {
+        let mut interceptor = SubscriberPli::sender_reports();
+        interceptor.handle_read(message(vec![
+            Box::new(ReceiverReport::default()),
+            Box::new(rtcp::sender_report::SenderReport { ssrc: 42, ntp_time: 123, rtp_time: 456, ..Default::default() }),
+            Box::new(PictureLossIndication::default()),
+        ])).unwrap();
+        let output = interceptor.poll_read().unwrap();
+        assert!(output.message.has(&Attribute::DeliverToApplication));
+        let Packet::Rtcp(packets) = output.message.packet else { panic!("expected RTCP"); };
+        assert_eq!(packets.len(), 1);
+        let report = packets[0].as_any().downcast_ref::<rtcp::sender_report::SenderReport>().unwrap();
+        assert_eq!((report.ssrc, report.ntp_time, report.rtp_time), (42, 123, 456));
     }
 }
