@@ -43,6 +43,10 @@ file and an `EXT-X-MAP`, with an `EXT-X-DISCONTINUITY` on both video and audio.
 A change inside one source timeline span splits that span on the keyframe for
 both playlists. Original media timestamps are retained; audio is not restarted
 or independently rebased. Every saved segment contains one decoder configuration.
+Empty MoQ discontinuity groups are control markers, even when their timeline
+range is marked non-keyframe. They carry the discontinuity to the next media
+group; the recorder checks that group's actual H.264 payload for an IDR rather
+than rejecting the whole range based on its first group's metadata.
 Stopping drains no new timeline records, but completes any disk write in progress;
 ending the source drains the already published timeline through held track handles.
 

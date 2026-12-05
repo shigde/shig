@@ -5,11 +5,15 @@ use bytes::Bytes;
 use gstreamer::prelude::*;
 
 fn keyframe(width: u32, height: u32) -> Bytes {
+    encoded_frames(width, height, 1).remove(0)
+}
+
+fn encoded_frames(width: u32, height: u32, count: usize) -> Vec<Bytes> {
     gstreamer::init().unwrap();
     let pipeline = gstreamer::parse::launch(&format!(
-        "videotestsrc num-buffers=1 ! video/x-raw,width={width},height={height},framerate=30/1 \
+        "videotestsrc num-buffers={count} ! video/x-raw,width={width},height={height},framerate=30/1 \
          ! videoconvert ! video/x-raw,format=I420 \
-         ! x264enc tune=zerolatency byte-stream=true key-int-max=1 bframes=0 \
+         ! x264enc tune=zerolatency byte-stream=true key-int-max=100 bframes=0 \
          ! video/x-h264,profile=baseline,stream-format=byte-stream,alignment=au ! appsink name=encoded sync=false"
     ))
     .unwrap()
@@ -21,11 +25,16 @@ fn keyframe(width: u32, height: u32) -> Bytes {
         .downcast::<gstreamer_app::AppSink>()
         .unwrap();
     pipeline.set_state(gstreamer::State::Playing).unwrap();
-    let sample = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5));
+    let mut frames = Vec::new();
+    for _ in 0..count {
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .expect("x264 must produce the requested frames");
+        let data = sample.buffer().unwrap().map_readable().unwrap();
+        frames.push(Bytes::copy_from_slice(&data));
+    }
     pipeline.set_state(gstreamer::State::Null).unwrap();
-    let sample = sample.expect("x264 must produce a keyframe");
-    let data = sample.buffer().unwrap().map_readable().unwrap();
-    Bytes::copy_from_slice(&data)
+    frames
 }
 
 fn push(track: &mut moq_mux::import::Track, frame: &Bytes, second: u64) {
@@ -51,10 +60,16 @@ async fn record_after_initialization(
     initial_size: (u32, u32),
     changes: bool,
     stop_live: bool,
+    discontinuities: &[u64],
 ) -> anyhow::Result<()> {
     let initial = keyframe(initial_size.0, initial_size.1);
     let hd = keyframe(1280, 720);
     let small = keyframe(960, 540);
+    let delta = if discontinuities.is_empty() {
+        None
+    } else {
+        Some(encoded_frames(1280, 720, 2).remove(1))
+    };
     let root = std::env::temp_dir().join(format!("shig-resolution-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).await.unwrap();
     let result = async {
@@ -106,12 +121,26 @@ async fn record_after_initialization(
             push(&mut track, &initial, second);
             audio_second(&mut audio, second);
         }
-        let writer = HlsWriter::open(
-            moq_mux::Source::new(origin.consume(), "resolution-test"),
-            root.join("recording"),
-        )
-        .await
-        .context("Open test HLS recording")?;
+        let source = moq_mux::Source::new(origin.consume(), "resolution-test");
+        let mut marker_timeline = if discontinuities.is_empty() {
+            None
+        } else {
+            use moq_mux::catalog::Stream;
+            let mut catalogs = source.catalog::<()>(Default::default()).await?;
+            let snapshot = catalogs.next().await?.unwrap();
+            let video_name = snapshot.video.renditions.keys().next().unwrap().clone();
+            Some((
+                moq_mux::timeline::Consumer::<()>::subscribe(
+                    &source.broadcast().await?,
+                    snapshot.archive.as_ref().unwrap(),
+                )
+                .await?,
+                video_name,
+            ))
+        };
+        let writer = HlsWriter::open(source, root.join("recording"))
+            .await
+            .context("Open test HLS recording")?;
         // Force HLS to resolve and cache the old SPS/PPS before HD frames arrive.
         let mut renditions = writer.broadcaster.renditions();
         let rendition = loop {
@@ -133,6 +162,18 @@ async fn record_after_initialization(
         let stop = CancellationToken::new();
         let task = tokio::spawn(writer.run(stop.clone()));
         for second in 6..34 {
+            if discontinuities.contains(&second) {
+                // End the previous keyframe group with an actual delta frame at
+                // the segment boundary. The following empty marker is then the
+                // new range's first group (keyframe=false), followed by an IDR.
+                push(&mut track, delta.as_ref().unwrap(), second);
+                track
+                    .cut(Some(
+                        moq_net::Timestamp::from_micros(second * 1_000_000).unwrap(),
+                    ))
+                    .unwrap();
+                track.discontinuity().unwrap();
+            }
             let frame = if changes && (14..22).contains(&second) {
                 &small
             } else {
@@ -166,6 +207,21 @@ async fn record_after_initialization(
             audio.finish().unwrap();
             catalog.finish().unwrap();
             broadcast.close();
+        }
+        if let Some((timeline, video_name)) = marker_timeline.as_mut() {
+            let mut non_keyframe_range = false;
+            while let Some(event) = timeline.next().await? {
+                if let moq_mux::timeline::Event::Push { entry, .. } = event {
+                    non_keyframe_range |= entry
+                        .tracks
+                        .get(video_name.as_str())
+                        .is_some_and(|ranges| ranges.iter().any(|range| !range.keyframe));
+                }
+            }
+            assert!(
+                non_keyframe_range,
+                "fixture did not exercise the rejected timeline flag"
+            );
         }
         tokio::time::timeout(Duration::from_secs(5), task)
             .await??
@@ -202,6 +258,13 @@ async fn record_after_initialization(
             vec![(1280, 720)]
         };
         assert_eq!(sizes, expected, "wrong SPS sequence; playlist: {playlist}");
+        if !discontinuities.is_empty() {
+            assert_eq!(
+                playlist.matches("#EXT-X-DISCONTINUITY\n").count(),
+                3,
+                "the control marker and both resolution changes must be preserved"
+            );
+        }
         if changes {
             assert!(
                 playlist.contains("#EXTINF:2.00000,"),
@@ -258,28 +321,35 @@ async fn record_after_initialization(
 
 #[tokio::test]
 async fn hd_recording_keeps_matching_decoder_dimensions() {
-    record_after_initialization((1280, 720), false, false)
+    record_after_initialization((1280, 720), false, false, &[])
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn hd_recording_uses_current_sps_after_smaller_initialization() {
-    record_after_initialization((960, 540), false, false)
+    record_after_initialization((960, 540), false, false, &[])
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn recording_survives_720_to_540_to_720_with_aligned_audio() {
-    record_after_initialization((1280, 720), true, false)
+    record_after_initialization((1280, 720), true, false, &[])
         .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn adaptive_recording_can_stop_while_the_stream_remains_live() {
-    record_after_initialization((1280, 720), true, true)
+    record_after_initialization((1280, 720), true, true, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn empty_discontinuity_markers_before_keyframes_do_not_abort_recording() {
+    record_after_initialization((1280, 720), true, false, &[8])
         .await
         .unwrap();
 }
