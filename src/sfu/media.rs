@@ -414,7 +414,7 @@ impl KeyframeSource {
         }
 
         let Some(source_track) = &self.source_track else {
-            log::info!(
+            log::debug!(
                 "cannot request keyframe without source track, media_id={}, subscriber_peer_id={}",
                 self.id,
                 subscriber_peer_id
@@ -435,14 +435,14 @@ impl KeyframeSource {
             })])
             .await
         {
-            Ok(()) => log::info!(
+            Ok(()) => log::debug!(
                 "keyframe request queued, media_id={}, publisher_peer_id={}, subscriber_peer_id={}, media_ssrc={}",
                 self.id,
                 self.peer_id,
                 subscriber_peer_id,
                 self.ssrc
             ),
-            Err(err) => log::info!(
+            Err(err) => log::debug!(
                 "could not request keyframe, media_id={}, publisher_peer_id={}: {err}",
                 self.id,
                 self.peer_id
