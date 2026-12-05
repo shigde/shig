@@ -272,6 +272,95 @@ mod tests {
     }
 
     #[test]
+    fn sender_reports_and_next_keyframe_correct_1200ms_arrival_skew() {
+        // Check both delay directions and both orders of receiving the reports.
+        // Audio and video have independent RTP origins and real codec clock rates.
+        for delayed_video in [true, false] {
+            for report_order in [[1, 2], [2, 1]] {
+                let base = Instant::now();
+                let audio_rate = NonZeroU32::new(48_000).unwrap();
+                let video_rate = NonZeroU32::new(90_000).unwrap();
+                let mut clock = PlaybackClock::new([(1, audio_rate), (2, video_rate)]);
+                let media_at = |ssrc, capture_ms: u64| {
+                    let (origin, clock_rate) = if ssrc == 1 {
+                        (3_000_000, audio_rate)
+                    } else {
+                        (700_000_000, video_rate)
+                    };
+                    MediaTime {
+                        ticks: origin + capture_ms * u64::from(clock_rate.get()) / 1000,
+                        clock_rate,
+                    }
+                };
+                let mut audio = Vec::new();
+                let mut video = Vec::new();
+                let mut video_deferred = false;
+                let mut video_stepped = false;
+                let mut audio_stepped = false;
+
+                // Feed in actual arrival order, with a persistent 1200 ms delay
+                // on one track. Advance a virtual clock only: no sleeping or I/O.
+                for arrival_ms in (0..=6000u64).step_by(20) {
+                    for ssrc in [1, 2] {
+                        let delayed = (ssrc == 2) == delayed_video;
+                        let Some(capture_ms) = arrival_ms.checked_sub(if delayed { 1200 } else { 0 }) else {
+                            continue;
+                        };
+                        // The first post-report video keyframe is at capture 3.6 s.
+                        let opens_group = ssrc == 1 || capture_ms == 0 || capture_ms == 3600;
+                        let mapped = clock.map(
+                            ssrc, base + Duration::from_millis(arrival_ms),
+                            media_at(ssrc, capture_ms), opens_group,
+                        ).unwrap();
+                        if ssrc == 1 {
+                            audio_stepped |= mapped.stepped;
+                            audio.push(mapped.timestamp_us);
+                        } else {
+                            video_deferred |= mapped.deferred;
+                            video_stepped |= mapped.stepped;
+                            if capture_ms >= 3600 { assert!(!mapped.deferred); }
+                            video.push(mapped.timestamp_us);
+                        }
+                    }
+
+                    if arrival_ms == 2400 {
+                        // Both reports say capture 1 s corresponds to sender NTP
+                        // 101 s. Their different RTP numbers represent the same time.
+                        for (index, ssrc) in report_order.into_iter().enumerate() {
+                            let delayed = (ssrc == 2) == delayed_video;
+                            let reference = media_at(ssrc, arrival_ms - if delayed { 1200 } else { 0 });
+                            let sender_report = report(ssrc, 101, media_at(ssrc, 1000).ticks as u32);
+                            assert!(clock.observe(&sender_report, reference));
+                            assert_eq!(clock.sender_epoch_us.is_some(), index == 1);
+                        }
+                    }
+                }
+
+                // These entries represent the SAME capture instant, not frames
+                // that merely happen to be delivered at the same local instant.
+                assert_eq!(audio[0].abs_diff(video[0]), 1_200_000);
+                let keyframe_index = 3600 / 20;
+                let last_common_index = audio.len().min(video.len()) - 1;
+                for index in keyframe_index..=last_common_index {
+                    assert_eq!(audio[index], video[index],
+                        "capture_ms={}, delayed_video={delayed_video}, report_order={report_order:?}", index * 20);
+                    assert_eq!(audio[index], index as u64 * 20_000 + 1_200_000);
+                }
+                // Synchronization must neither rewind a track nor stall its clock.
+                assert!(audio.windows(2).all(|pair| pair[1] > pair[0]));
+                assert!(video.windows(2).all(|pair| pair[1] > pair[0]));
+                for output in [&audio, &video] {
+                    assert!(output[keyframe_index..].windows(2)
+                        .all(|pair| pair[1] - pair[0] == 20_000));
+                }
+                assert_eq!(video_deferred, !delayed_video);
+                assert_eq!(video_stepped, !delayed_video);
+                assert_eq!(audio_stepped, delayed_video);
+            }
+        }
+    }
+
+    #[test]
     fn large_correction_waits_for_caller_provided_group_boundary() {
         let base = Instant::now();
         let mut clock = anchored_clock(base);
