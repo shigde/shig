@@ -11,6 +11,9 @@ use std::{num::NonZeroU32, sync::Arc};
 const REORDER_TIMEOUT: Duration = Duration::from_millis(50);
 const HOLD_BACK: usize = 3;
 
+#[path = "clock_diagnostics.rs"]
+mod clock_diagnostics;
+
 struct Ingest {
     audio_ssrc: u32,
     video_ssrc: u32,
@@ -24,6 +27,7 @@ struct Ingest {
     last_keyframe: Option<u64>,
     request_keyframe: bool,
     recovery: Arc<crate::sfu::rtc::nack_recovery::NackRecovery>,
+    clock_diagnostics: clock_diagnostics::ClockDiagnostics,
 }
 
 struct Output {
@@ -63,6 +67,7 @@ impl Ingest {
             last_keyframe: None,
             request_keyframe: false,
             recovery: Arc::default(),
+            clock_diagnostics: clock_diagnostics::ClockDiagnostics::new(audio_ssrc, video_ssrc),
         })
     }
 
@@ -99,7 +104,13 @@ impl Ingest {
             .as_ref()
             .filter(|_| !packet.payload.is_empty())
         {
-            self.clock.observe(report, time);
+            let trace = self.clock_diagnostics.wants_report(video, report);
+            let before = trace.then(|| self.clock.sender_time(expected, time)).flatten().map(|time| time.micros);
+            let accepted = self.clock.observe(report, time);
+            if trace {
+                let after = self.clock.sender_time(expected, time).map(|time| time.micros);
+                self.clock_diagnostics.sender_report(video, report, time, accepted, before, after);
+            }
         }
         let meta = RtpMeta {
             received: input.received,
@@ -176,6 +187,7 @@ impl Ingest {
                 }
             }
         }
+        self.clock_diagnostics.summary(now);
         Ok(output)
     }
 
@@ -227,6 +239,7 @@ impl Ingest {
             .clock
             .map(ssrc, arrival, frame.time, !video || keyframe)
             .context("MediaBridge could not map frame time")?;
+        self.clock_diagnostics.frame(video, frame.time, arrival, mapped, Instant::now());
         Ok(Some(Output {
             video,
             keyframe,
@@ -323,6 +336,7 @@ impl HangPublisher {
             &self.video.capability.sdp_fmtp_line,
         )?;
         ingest.recovery = self.video.nack_recovery.clone();
+        ingest.clock_diagnostics.stream = self.name.clone();
         let recovery = ingest.recovery.clone();
         if cancel.is_cancelled() {
             return Ok(());

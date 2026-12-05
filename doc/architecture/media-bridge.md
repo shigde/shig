@@ -91,6 +91,42 @@ Audio continues independently while video is waiting for recovery.
 
 ## Lifecycle and diagnostics
 
+### A/V clock diagnostics
+
+Enable only the clock logs with
+`RUST_LOG=info,shig_server::sfu::relay::publisher::bridge::clock_diagnostics=debug`.
+They observe existing calculations without changing timestamps, requesting
+keyframes or changing group boundaries.
+
+- `MediaBridge clock arrival anchor`: once per track's first admitted frame;
+  records the fixed arrival offset, RTP clock rate and initial playback time.
+- `MediaBridge clock sender report`: each newly encountered report, its acceptance,
+  raw NTP/RTP pair, and sender-time projection before/after at the SAME reference
+  RTP timestamp. Repeated copies attached to subsequent packets are suppressed.
+- `MediaBridge clock sender timeline active`: when a track first uses the shared
+  sender epoch instead of arrival fallback.
+- `MediaBridge clock correction`: signed target-minus-continuation correction,
+  actual output, and deferred/stepped/clamped flags. Phase changes log immediately;
+  a continuing abnormal phase logs at most once per second.
+- `MediaBridge clock A/V summary`: at most once per second while ingest drains,
+  after both tracks have output. Includes report availability, last RTP/output
+  times, sender-based targets, sample age and application assembly wait.
+
+`sender_target_us` is signed and captured BEFORE nonnegative and monotonic clamps.
+Negative corrections and blocked backwards movement therefore remain visible.
+`mapping_error_us = output_us - sender_target_us` measures the local mapper's
+deviation from its sender-based target. `av_mapping_skew_us` is audio's mapping
+error minus video's mapping error; a positive value means the audio mapping is
+farther ahead of its target. It is not the raw difference between the latest A/V
+timestamps, since those frames can represent different capture instants. `None`
+means the shared sender-time comparison is not yet available. Sample ages show
+when this comparison includes old output. These logs do not establish lip sync
+at the source or player, or prove that both sender reports use a common clock.
+
+For example `av_mapping_skew_us=Some(1200000)` is 1.2 seconds of difference
+between the two mapping errors. Correlate that line with `correction` and
+`sender report` events for the same stream/SSRCs.
+
 The same RelayActor owns startup, cancellation and restart. Readiness is reported
 after track importers are reserved. Shutdown stops recording registration and
 finishes both tracks while preserving the original publication error.

@@ -22,7 +22,7 @@ pub use error::PacketError;
 pub use frame::{Depacketized, MediaTime, RtpMeta, SeqNo};
 pub use h264::{H264CodecExtra, H264Depacketizer};
 pub use opus::OpusDepacketizer;
-pub use playback_clock::{MappedTime, PlaybackClock};
+pub use playback_clock::{MappedTime, MappingDiagnostics, PlaybackClock};
 pub use sender_clock::{SenderClock, SenderTime};
 
 /// Codec-specific metadata collected for one assembled output frame.

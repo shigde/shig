@@ -41,6 +41,21 @@ pub struct MappedTime {
     pub stepped: bool,
     /// A forward correction was deferred until a caller-provided group boundary.
     pub deferred: bool,
+    /// Read-only inputs and decisions for application diagnostics, before time clamping.
+    pub diagnostics: MappingDiagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappingDiagnostics {
+    pub initial_anchor: bool,
+    pub arrival_offset_us: i128,
+    pub fallback_us: u64,
+    pub previous_us: Option<u64>,
+    pub continued_us: Option<u64>,
+    pub sender_epoch_us: Option<i128>,
+    /// Signed sender-based target, BEFORE nonnegative and monotonic clamping.
+    pub sender_target_us: Option<i128>,
+    pub clamped: bool,
 }
 
 impl PlaybackClock {
@@ -86,6 +101,11 @@ impl PlaybackClock {
         true
     }
 
+    /// Read-only sender-time projection, independent of the playback epoch or clamping.
+    pub fn sender_time(&self, ssrc: u32, media: MediaTime) -> Option<crate::SenderTime> {
+        self.tracks.get(&ssrc)?.sender.map(media)
+    }
+
     /// Maps one frame using its earliest packet arrival and extended media time.
     ///
     /// The caller must mark boundaries at which a timeline step is allowed using
@@ -107,6 +127,7 @@ impl PlaybackClock {
         let media_us = to_media_us(media)?;
         let epoch = *self.arrival_epoch.get_or_insert(arrival);
         let track = self.tracks.get_mut(&ssrc).expect("configured track");
+        let initial_anchor = track.arrival_offset_us.is_none();
         let offset = *track.arrival_offset_us.get_or_insert_with(|| {
             let wall_us = if arrival >= epoch {
                 arrival.duration_since(epoch).as_micros() as i128
@@ -126,10 +147,11 @@ impl PlaybackClock {
         track.last_output_us = Some(fallback);
 
         self.establish_sender_epoch();
-        let mapped = self
+        let sender_target_us = self
             .sender_epoch_us
             .zip(self.tracks.get(&ssrc)?.sender.map(media))
-            .map(|(epoch, sender)| to_u64(sender.micros - epoch));
+            .map(|(epoch, sender)| sender.micros - epoch);
+        let mapped = sender_target_us.map(to_u64);
         // Clamp both sender-based and fallback output against already published time.
         let output = mapped
             .unwrap_or(fallback)
@@ -147,6 +169,13 @@ impl PlaybackClock {
             timestamp_us,
             stepped,
             deferred,
+            diagnostics: MappingDiagnostics {
+                initial_anchor, arrival_offset_us: offset, fallback_us: fallback,
+                previous_us: previous, continued_us: continued,
+                sender_epoch_us: self.sender_epoch_us, sender_target_us,
+                clamped: output != mapped.unwrap_or(fallback)
+                    || sender_target_us.is_some_and(|target| target < 0 || target > u64::MAX as i128),
+            },
         })
     }
 
@@ -382,8 +411,11 @@ mod tests {
         let first = mapped(&mut clock, 1, base, 2_000_000);
         // Newer NTP but a farther-ahead RTP anchor moves this media's mapping back.
         assert!(clock.observe(&report(1, 102, 4_000_000), media(4_000_000)));
-        let next = mapped(&mut clock, 1, base, 2_020_000);
-        assert_eq!(next, first + 1);
+        let next = clock.map(1, base, media(2_020_000), true).unwrap();
+        assert_eq!(next.timestamp_us, first + 1);
+        assert!(next.diagnostics.clamped);
+        assert_eq!(next.diagnostics.sender_target_us, Some(70_000));
+        assert_eq!(next.diagnostics.continued_us, Some(1_070_000));
     }
 
     #[test]
