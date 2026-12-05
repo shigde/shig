@@ -32,6 +32,7 @@ struct Track {
     init: Option<Bytes>,
     playlist: String,
     target_duration: u64,
+    needs_discontinuity: bool,
 }
 
 pub(super) struct Prepared {
@@ -93,6 +94,7 @@ pub(super) async fn prepare(source: &moq_mux::Source) -> anyhow::Result<Option<P
             init: None,
             playlist: String::new(),
             target_duration: 1,
+            needs_discontinuity: false,
         });
     }
     for (name, config) in &catalog.audio.renditions {
@@ -119,6 +121,7 @@ pub(super) async fn prepare(source: &moq_mux::Source) -> anyhow::Result<Option<P
             init: None,
             playlist: String::new(),
             target_duration: 1,
+            needs_discontinuity: false,
         });
     }
     Ok(Some(Prepared {
@@ -173,7 +176,8 @@ pub(super) async fn record(
             .context("Recording timestamp overflow")?;
         let mut parts = BTreeMap::<String, Vec<Part>>::new();
         let mut boundaries = BTreeSet::from([start, end]);
-        for track in &tracks {
+        let mut discontinuities = BTreeSet::new();
+        for track in &mut tracks {
             let Some(ranges) = entry.tracks.get(&track.name) else {
                 continue;
             };
@@ -187,10 +191,6 @@ pub(super) async fn record(
             let consumer = &track.consumer;
             let mut previous = track.init.clone();
             for range in ranges {
-                ensure!(
-                    !track.video || range.keyframe,
-                    "Recording video does not start with a keyframe"
-                );
                 for group in range.start..=range.end {
                     let mut muxer = if track.video {
                         let mut config = catalog.video.renditions[&track.name].clone();
@@ -211,12 +211,31 @@ pub(super) async fn record(
                         frames = muxer.read(&mut fetched) => frames?,
                     };
                     if frames.is_empty() {
+                        // MoQ publishes discontinuities as empty, non-keyframe
+                        // groups. They are control markers, not undecodable video.
+                        track.needs_discontinuity |= track.video;
                         continue;
+                    }
+                    if track.video {
+                        // Muxer::read marks every group's first frame as a keyframe.
+                        // Validate the actual length-prefixed H.264 payload instead.
+                        ensure!(
+                            starts_with_idr(&frames[0].payload)?,
+                            "Recording video does not start with a keyframe"
+                        );
                     }
                     let init = muxer
                         .init()?
                         .context("Recording group has no decoder configuration")?;
                     let group_start = Duration::from(frames[0].timestamp);
+                    if track.needs_discontinuity {
+                        let boundary = group_start.max(start);
+                        if boundary < end {
+                            boundaries.insert(boundary);
+                            discontinuities.insert(boundary);
+                            track.needs_discontinuity = false;
+                        }
+                    }
                     if track.video
                         && previous.as_ref().is_some_and(|p| p != &init)
                         && group_start > start
@@ -237,6 +256,7 @@ pub(super) async fn record(
         for span in boundaries.windows(2) {
             let span_duration = span[1] - span[0];
             let mut changed = interrupted
+                || discontinuities.contains(&span[0])
                 || last_end.is_some_and(|last: Duration| {
                     span[0].abs_diff(last) > Duration::from_millis(1)
                 });
@@ -342,6 +362,39 @@ pub(super) async fn record(
         crate::metrics::recorder::segment_processed(started.elapsed());
     }
     finish(writer, tracks, first_sequence, sequence, duration).await
+}
+
+/// The public CMAF muxer normalizes Annex-B H.264 to four-byte NAL lengths.
+/// AUD/SEI can precede the slice, but the first actual slice must be an IDR.
+fn starts_with_idr(mut payload: &[u8]) -> anyhow::Result<bool> {
+    while !payload.is_empty() {
+        ensure!(payload.len() >= 4, "Truncated recording H.264 NAL length");
+        let length = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+        payload = &payload[4..];
+        ensure!(
+            length > 0 && length <= payload.len(),
+            "Invalid recording H.264 NAL length"
+        );
+        match payload[0] & 31 {
+            1..=5 => return Ok(payload[0] & 31 == 5),
+            _ => payload = &payload[length..],
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_with_idr;
+
+    #[test]
+    fn actual_non_idr_video_still_cannot_start_a_recording_group() {
+        assert!(starts_with_idr(&[0, 0, 0, 1, 0x65]).unwrap());
+        assert!(!starts_with_idr(&[0, 0, 0, 1, 0x61]).unwrap());
+        assert!(!starts_with_idr(&[0, 0, 0, 1, 0x09, 0, 0, 0, 1, 0x61]).unwrap());
+        assert!(starts_with_idr(&[0, 0, 0, 1, 0x09, 0, 0, 0, 1, 0x65]).unwrap());
+        assert!(starts_with_idr(&[0, 0, 0, 2, 0x65]).is_err());
+    }
 }
 
 async fn finish(
