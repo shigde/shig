@@ -4,7 +4,7 @@ use crate::models::error::ApiError;
 use actix_web::web;
 use diesel::prelude::*;
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
-use moq_auth::{Grant, Pattern, Request};
+use moq_auth::{Grant, Prefix, Request};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -66,7 +66,11 @@ fn decide(request: &Request, pool: &DbPool, jwt: &JWTConfig) -> Result<Grant, Ap
     if authenticated.is_none() {
         query = query.filter(streams::is_public.eq(true));
     }
-    let root = moq_net::Path::new(&request.path);
+    let root = moq_net::Path::new(request.path.trim_start_matches('/')).map_err(|_| {
+        ApiError::Unauthorized {
+            error_message: "Invalid relay path".into(),
+        }
+    })?;
     let parts: Vec<_> = root
         .as_str()
         .split('/')
@@ -84,17 +88,18 @@ fn decide(request: &Request, pool: &DbPool, jwt: &JWTConfig) -> Result<Grant, Ap
         query = query.filter(streams::uuid.eq(stream.to_string()));
     }
     let paths = query.load::<(String, String)>(&mut conn)?;
-    let subscribe = paths
+    let subscribe: moq_auth::Prefixes = paths
         .into_iter()
         .map(|(channel, stream)| format!("live/{channel}/{stream}"))
         .filter_map(|path| {
             moq_net::Path::new(&path)
+                .ok()?
                 .strip_prefix(&root)
-                .and_then(|relative| Pattern::literal(relative.as_str()).ok())
+                .and_then(|relative| relative.as_str().parse::<Prefix>().ok())
         })
         .collect();
     // No network publishing grant: the authorized SFU publishes directly to the origin.
-    let grant = Grant::new(Default::default(), subscribe);
+    let grant = Grant::new(moq_auth::Prefixes::default(), subscribe);
     grant.validate().map_err(|_| ApiError::Unauthorized {
         error_message: "No accessible streams".into(),
     })?;
@@ -128,7 +133,7 @@ pub async fn authorize_relay(
                 admission.grant(consumer);
             }
             Ok(Err(ApiError::Unauthorized { .. } | ApiError::Forbidden { .. })) => {
-                admission.refuse(moq_relay::auth::Error::Refused);
+                admission.refuse(moq_relay::auth::Error::Refused(Default::default()));
             }
             Ok(Err(error)) => {
                 log::error!("Relay authorization database failure: {error}");

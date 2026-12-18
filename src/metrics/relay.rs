@@ -28,7 +28,8 @@ struct TrafficSnapshot {
     stale_bytes: u64,
     stale_frames: u64,
     stale_groups: u64,
-    stale_datagrams: u64,
+    // MoQ 0.22 no longer reports this counter; preserve the JSON field as unavailable.
+    stale_datagrams: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -73,7 +74,7 @@ fn traffic_snapshots(snapshot: &Snapshot) -> Vec<TrafficSnapshot> {
             stale_bytes: totals.stale.bytes,
             stale_frames: totals.stale.frames,
             stale_groups: totals.stale.groups,
-            stale_datagrams: totals.stale.datagrams,
+            stale_datagrams: None,
         })
         .collect()
 }
@@ -92,4 +93,3 @@ fn session_snapshots(snapshot: &Snapshot) -> Vec<SessionSnapshot> {
         })
         .collect()
 }
-

@@ -7,7 +7,7 @@ use crate::models::error::ApiError;
 use crate::sfu::{lobby::KickPeer, peer::PeerId, PublishLobbyStream, Sfu};
 use actix::Addr;
 use actix_web::web;
-use moq_relay::auth::Token as AuthToken;
+use moq_relay::auth::Granted as AuthToken;
 
 pub(crate) async fn publish(
     pool: &web::Data<DbPool>,
@@ -89,7 +89,11 @@ pub(crate) async fn publish(
         }
     }
     crate::models::inbox::stream_state(
-        &mut conn, db_stream.id, publishing, &user.name, &db_stream.title,
+        &mut conn,
+        db_stream.id,
+        publishing,
+        &user.name,
+        &db_stream.title,
     )?;
     Ok(())
 }
@@ -97,10 +101,11 @@ fn internal_publish_token(channel_id: &str, _stream_id: &str) -> AuthToken {
     AuthToken::new(
         &format!("live/{}", channel_id),
         &moq_auth::Grant::new(
-            ["**".parse().expect("valid publish pattern")]
+            ["".parse().expect("valid publish pattern")]
                 .into_iter()
-                .collect(),
-            Default::default(),
+                .collect::<moq_auth::Prefixes>(),
+            moq_auth::Prefixes::default(),
         ),
     )
+    .expect("valid internal relay grant")
 }

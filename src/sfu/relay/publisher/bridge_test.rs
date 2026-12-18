@@ -30,20 +30,40 @@ fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
     let now = Instant::now();
     let mut ingest = Ingest::new(7, 42, 90_000, "sprop-parameter-sets=ZwE=,aAI=").unwrap();
     // Same sender instant, but audio initially arrives 1.2 s after video.
-    ingest.push(input(42, 100, 90_000, true, &[0x65, 1], now), true).unwrap();
+    ingest
+        .push(input(42, 100, 90_000, true, &[0x65, 1], now), true)
+        .unwrap();
     assert_eq!(ingest.drain(now).unwrap()[0].timestamp_us, 0);
     let audio_start = now + Duration::from_millis(1200);
-    ingest.push(input(7, 10, 48_000, false, &[0xf8, 0xff, 0xfe], audio_start), false).unwrap();
-    assert_eq!(ingest.drain(audio_start).unwrap()[0].timestamp_us, 1_200_000);
+    ingest
+        .push(
+            input(7, 10, 48_000, false, &[0xf8, 0xff, 0xfe], audio_start),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        ingest.drain(audio_start).unwrap()[0].timestamp_us,
+        1_200_000
+    );
     assert!(!ingest.request_keyframe);
 
     for (video, ssrc, seq, rtp, report_rtp, data) in [
         (false, 7, 11, 48_960, 48_000, &[0xf8, 0xff, 0xfe][..]),
         (true, 42, 101, 91_800, 90_000, &[0x61, 2][..]),
     ] {
-        let mut packet = input(ssrc, seq, rtp, video, data, now + Duration::from_millis(1220));
+        let mut packet = input(
+            ssrc,
+            seq,
+            rtp,
+            video,
+            data,
+            now + Duration::from_millis(1220),
+        );
         packet.sender_report = Some(Arc::new(rtcp::sender_report::SenderReport {
-            ssrc, ntp_time: 100u64 << 32, rtp_time: report_rtp, ..Default::default()
+            ssrc,
+            ntp_time: 100u64 << 32,
+            rtp_time: report_rtp,
+            ..Default::default()
         }));
         ingest.push(packet, video).unwrap();
     }
@@ -52,12 +72,36 @@ fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
     assert_eq!(frames[0].timestamp_us, 1_220_000);
     assert_eq!(frames[1].timestamp_us, 20_000);
     assert!(!frames[1].stepped);
-    assert!(!ingest.waiting_keyframe, "valid delta frames must continue flowing");
-    assert!(std::mem::take(&mut ingest.request_keyframe), "deferred correction must request a keyframe immediately");
+    assert!(
+        !ingest.waiting_keyframe,
+        "valid delta frames must continue flowing"
+    );
+    assert!(
+        std::mem::take(&mut ingest.request_keyframe),
+        "deferred correction must request a keyframe immediately"
+    );
 
     // If the shared PLI gate suppressed that request, a following delta retries.
-    ingest.push(input(42, 102, 93_600, true, &[0x61, 3], now + Duration::from_millis(1240)), true).unwrap();
-    assert_eq!(ingest.drain(now + Duration::from_millis(1240)).unwrap().len(), 1);
+    ingest
+        .push(
+            input(
+                42,
+                102,
+                93_600,
+                true,
+                &[0x61, 3],
+                now + Duration::from_millis(1240),
+            ),
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        ingest
+            .drain(now + Duration::from_millis(1240))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(std::mem::take(&mut ingest.request_keyframe));
 
     // The requested keyframe applies the correction and ends these requests.
@@ -65,7 +109,19 @@ fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
         (false, 7, 12, 50_880, &[0xf8, 0xff, 0xfe][..]),
         (true, 42, 103, 95_400, &[0x65, 4][..]),
     ] {
-        ingest.push(input(ssrc, seq, rtp, video, data, now + Duration::from_millis(1260)), video).unwrap();
+        ingest
+            .push(
+                input(
+                    ssrc,
+                    seq,
+                    rtp,
+                    video,
+                    data,
+                    now + Duration::from_millis(1260),
+                ),
+                video,
+            )
+            .unwrap();
     }
     let frames = ingest.drain(now + Duration::from_millis(1260)).unwrap();
     assert_eq!(frames.len(), 2);
@@ -74,7 +130,19 @@ fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
     assert!(frames[1].keyframe && frames[1].stepped);
     assert!(!ingest.request_keyframe);
 
-    ingest.push(input(42, 104, 97_200, true, &[0x61, 5], now + Duration::from_millis(1280)), true).unwrap();
+    ingest
+        .push(
+            input(
+                42,
+                104,
+                97_200,
+                true,
+                &[0x61, 5],
+                now + Duration::from_millis(1280),
+            ),
+            true,
+        )
+        .unwrap();
     let frames = ingest.drain(now + Duration::from_millis(1280)).unwrap();
     assert_eq!(frames[0].timestamp_us, 1_280_000);
     assert!(!frames[0].stepped);
@@ -85,30 +153,65 @@ fn deferred_video_clock_correction_requests_keyframe_until_sync_is_applied() {
 fn pending_nack_survives_old_timeout_and_frame_count_then_accepts_repair() {
     use rtc::interceptor::{AttributedPacket, Packet, TaggedPacket};
     use rtc::sansio::Protocol;
-    use rtcp::transport_feedbacks::transport_layer_nack::{TransportLayerNack, nack_pairs_from_sequence_numbers};
+    use rtcp::transport_feedbacks::transport_layer_nack::{
+        nack_pairs_from_sequence_numbers, TransportLayerNack,
+    };
     let now = Instant::now();
     let mut ingest = Ingest::new(7, 42, 90_000, "sprop-parameter-sets=ZwE=,aAI=").unwrap();
-    ingest.push(input(42, 100, 90_000, true, &[0x65, 1], now), true).unwrap();
+    ingest
+        .push(input(42, 100, 90_000, true, &[0x65, 1], now), true)
+        .unwrap();
     assert_eq!(ingest.drain(now).unwrap().len(), 1);
-    let mut observer = crate::sfu::rtc::nack_recovery::RecoveryObserver::new(ingest.recovery.clone());
-    observer.handle_write(TaggedPacket {
-        now: now + Duration::from_millis(100), transport: Default::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(TransportLayerNack {
-            sender_ssrc: 1, media_ssrc: 42, nacks: nack_pairs_from_sequence_numbers(&[101]),
-        })])),
-    }).unwrap();
+    let mut observer =
+        crate::sfu::rtc::nack_recovery::RecoveryObserver::new(ingest.recovery.clone());
+    observer
+        .handle_write(TaggedPacket {
+            now: now + Duration::from_millis(100),
+            transport: Default::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(TransportLayerNack {
+                sender_ssrc: 1,
+                media_ssrc: 42,
+                nacks: nack_pairs_from_sequence_numbers(&[101]),
+            })])),
+        })
+        .unwrap();
     for seq in 102..=105 {
-        ingest.push(input(42, seq, 90_000 + u32::from(seq - 100) * 3_000, true, &[0x61, 2], now + Duration::from_millis(100)), true).unwrap();
+        ingest
+            .push(
+                input(
+                    42,
+                    seq,
+                    90_000 + u32::from(seq - 100) * 3_000,
+                    true,
+                    &[0x61, 2],
+                    now + Duration::from_millis(100),
+                ),
+                true,
+            )
+            .unwrap();
     }
     // Neither the old 50 ms timeout nor three complete successors may win.
-    assert!(ingest.drain(now + Duration::from_millis(200)).unwrap().is_empty());
+    assert!(ingest
+        .drain(now + Duration::from_millis(200))
+        .unwrap()
+        .is_empty());
     assert!(!ingest.waiting_keyframe);
     assert!(!ingest.request_keyframe);
-    let repair = input(42, 101, 93_000, true, &[0x61, 3], now + Duration::from_millis(210));
-    observer.handle_read(TaggedPacket {
-        now: repair.received, transport: Default::default(),
-        message: AttributedPacket::new(Packet::Rtp(repair.packet.as_ref().clone())),
-    }).unwrap();
+    let repair = input(
+        42,
+        101,
+        93_000,
+        true,
+        &[0x61, 3],
+        now + Duration::from_millis(210),
+    );
+    observer
+        .handle_read(TaggedPacket {
+            now: repair.received,
+            transport: Default::default(),
+            message: AttributedPacket::new(Packet::Rtp(repair.packet.as_ref().clone())),
+        })
+        .unwrap();
     ingest.push(repair, true).unwrap();
     let frames = ingest.drain(now + Duration::from_millis(210)).unwrap();
     assert_eq!(frames.len(), 5);
@@ -149,7 +252,10 @@ fn packet_loss_waits_for_new_keyframe_and_preserves_audio() {
         .push(input(42, 102, 93_000, true, &[0x61, 2], now), true)
         .unwrap();
     assert!(ingest.drain(now).unwrap().is_empty());
-    assert!(ingest.drain(now + Duration::from_millis(400)).unwrap().is_empty());
+    assert!(ingest
+        .drain(now + Duration::from_millis(400))
+        .unwrap()
+        .is_empty());
     assert!(ingest.waiting_keyframe);
     ingest
         .push(input(7, 10, 48_000, false, &[0xf8, 0xff, 0xfe], now), false)
@@ -177,13 +283,21 @@ fn incomplete_video_waits_for_a_complete_successor_before_recovery_expiry() {
         .unwrap();
     ingest.request_keyframe = false;
     assert_eq!(ingest.deadline(), None);
-    assert!(ingest.drain(now + Duration::from_secs(1)).unwrap().is_empty());
+    assert!(ingest
+        .drain(now + Duration::from_secs(1))
+        .unwrap()
+        .is_empty());
     assert!(!ingest.waiting_keyframe);
     let successor = now + Duration::from_secs(1);
-    ingest.push(input(42, 103, 96_000, true, &[0x65, 3], successor), true).unwrap();
+    ingest
+        .push(input(42, 103, 96_000, true, &[0x65, 3], successor), true)
+        .unwrap();
     let deadline = successor + Duration::from_millis(400);
     assert_eq!(ingest.deadline(), Some(deadline));
-    assert!(ingest.drain(deadline - Duration::from_millis(1)).unwrap().is_empty());
+    assert!(ingest
+        .drain(deadline - Duration::from_millis(1))
+        .unwrap()
+        .is_empty());
     let frames = ingest.drain(deadline).unwrap();
     assert_eq!(frames.len(), 1);
     assert!(frames[0].keyframe);
@@ -308,7 +422,7 @@ async fn native_publisher_delivers_moq_tracks_and_can_restart() {
     // Preserve the first packet's epoch, then exercise reordering across wrap.
     packets.swap(1, 2);
     let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-    let driver = tokio::spawn(moq_net::time::run(driver));
+    let driver = tokio::spawn(moq_net::clock::run(driver));
     for _ in 0..2 {
         let audio = media(false);
         let video = media(true);
@@ -331,11 +445,7 @@ async fn native_publisher_delivers_moq_tracks_and_can_restart() {
             .unwrap()
             .unwrap()
             .unwrap();
-        let broadcast = origin
-            .consume()
-            .request_broadcast("bridge-test")
-            .await
-            .unwrap();
+        let broadcast = origin.consume().request("bridge-test", None).await.unwrap();
         let subscriber = broadcast
             .track("video")
             .unwrap()
@@ -371,24 +481,33 @@ async fn native_publisher_delivers_moq_tracks_and_can_restart() {
         }
         let mut output = moq_mux::container::Consumer::new(
             subscriber,
-            moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+            moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
         );
         let frame = tokio::time::timeout(Duration::from_secs(3), output.read())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        let moq_mux::container::Read::Frame { frame, .. } = frame else {
+            panic!("expected a media frame")
+        };
         assert!(frame.keyframe);
         assert!(!frame.payload.is_empty());
         let mut audio_output = moq_mux::container::Consumer::new(
             audio_subscriber,
-            moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+            moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
         );
         let audio_frame = tokio::time::timeout(Duration::from_secs(3), audio_output.read())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        let moq_mux::container::Read::Frame {
+            frame: audio_frame, ..
+        } = audio_frame
+        else {
+            panic!("expected a media frame")
+        };
         assert_eq!(audio_frame.payload.as_ref(), &[0xf8, 0xff, 0xfe]);
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(3), run)

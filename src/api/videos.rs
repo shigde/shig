@@ -34,21 +34,30 @@ pub async fn playback_session(
     })?;
     let video = recorded_videos::find(&mut *pool.get()?, &uuid)?;
     if !video.is_visible_to(Some(session.principal.id)) {
-        return Err(ApiError::NotFound { error_message: "Replay is not available".into() });
+        return Err(ApiError::NotFound {
+            error_message: "Replay is not available".into(),
+        });
     }
     // The account middleware has already validated this Bearer token.
-    let token = req.headers().get(actix_web::http::header::AUTHORIZATION)
+    let token = req
+        .headers()
+        .get(actix_web::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' ')).map(|(_, token)| token.trim())
-        .ok_or_else(|| ApiError::NotFound { error_message: "Replay is not available".into() })?;
+        .and_then(|value| value.split_once(' '))
+        .map(|(_, token)| token.trim())
+        .ok_or_else(|| ApiError::NotFound {
+            error_message: "Replay is not available".into(),
+        })?;
     let cookie = actix_web::cookie::Cookie::build("shig_replay", token.to_owned())
         .path(format!("/static/recordings/{uuid}/"))
         .http_only(true)
         .secure(req.connection_info().scheme() == "https")
         .same_site(actix_web::cookie::SameSite::Strict)
         .finish();
-    Ok(HttpResponse::NoContent().cookie(cookie)
-        .insert_header(("Cache-Control", "private, no-store")).finish())
+    Ok(HttpResponse::NoContent()
+        .cookie(cookie)
+        .insert_header(("Cache-Control", "private, no-store"))
+        .finish())
 }
 
 /// Serve HLS files only when the replay itself is visible to this visitor.
@@ -64,7 +73,9 @@ pub async fn recording_file(
     })?;
     let relative = Path::new(&filename);
     if relative.as_os_str().is_empty()
-        || relative.components().any(|part| !matches!(part, Component::Normal(_)))
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
     {
         return Err(ApiError::NotFound {
             error_message: "Replay file is not available".into(),
@@ -79,20 +90,26 @@ pub async fn recording_file(
 
     let root = state.media.storage_directory().join(&uuid);
     let requested = root.join(relative);
-    let root = tokio::fs::canonicalize(root).await.map_err(|_| ApiError::NotFound {
-        error_message: "Replay file is not available".into(),
-    })?;
-    let file = tokio::fs::canonicalize(requested).await.map_err(|_| ApiError::NotFound {
-        error_message: "Replay file is not available".into(),
-    })?;
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|_| ApiError::NotFound {
+            error_message: "Replay file is not available".into(),
+        })?;
+    let file = tokio::fs::canonicalize(requested)
+        .await
+        .map_err(|_| ApiError::NotFound {
+            error_message: "Replay file is not available".into(),
+        })?;
     if !file.starts_with(&root) || !file.is_file() {
         return Err(ApiError::NotFound {
             error_message: "Replay file is not available".into(),
         });
     }
-    let named_file = NamedFile::open_async(file).await.map_err(|_| ApiError::NotFound {
-        error_message: "Replay file is not available".into(),
-    })?;
+    let named_file = NamedFile::open_async(file)
+        .await
+        .map_err(|_| ApiError::NotFound {
+            error_message: "Replay file is not available".into(),
+        })?;
     Ok(named_file
         .customize()
         .insert_header(("Cache-Control", "private, no-store")))
@@ -215,11 +232,18 @@ pub async fn update_video(
 ) -> Result<HttpResponse, ApiError> {
     if body.is_public == Some(true) || body.published == Some(true) {
         let mut conn = pool.get()?;
-        if body.is_public == Some(true) && !crate::models::streaming_policy::public_content_enabled(&mut conn)? {
-            return Err(ApiError::Forbidden { error_message: "Public content is disabled by the server administrator".into() });
+        if body.is_public == Some(true)
+            && !crate::models::streaming_policy::public_content_enabled(&mut conn)?
+        {
+            return Err(ApiError::Forbidden {
+                error_message: "Public content is disabled by the server administrator".into(),
+            });
         }
         if !crate::models::streaming_policy::can_stream(&mut conn, &session.principal)? {
-            return Err(ApiError::Forbidden { error_message: "This channel is not allowed to publish content on this server".into() });
+            return Err(ApiError::Forbidden {
+                error_message: "This channel is not allowed to publish content on this server"
+                    .into(),
+            });
         }
     }
     let video = recorded_videos::update(&mut *pool.get()?, &path, session.principal.id, &body)?;
@@ -243,22 +267,14 @@ pub async fn recording_ready(
         let source = find_stream_by_uuid(&mut conn, stream.clone())?;
         crate::db::channels::read::find_channel_by_id(&mut conn, source.channel_id)?
     };
-    let grant = moq_auth::Grant::new(
-        Default::default(),
-        [stream.parse().expect("validated stream UUID")]
-            .into_iter()
-            .collect(),
-    );
-    let token = moq_relay::auth::Token::new(&format!("live/{}", channel.uuid), &grant);
-    let origin = state
-        .cluster
-        .subscriber(&token)
-        .ok_or_else(|| ApiError::Forbidden {
-            error_message: "Recording source is not authorized".into(),
+    let source = recording_source(&state, &channel.uuid, &stream)
+        .await
+        .map_err(|error| ApiError::ServiceUnavailable {
+            error_message: error.to_string(),
         })?;
     state
         .media
-        .wait_recording_ready(moq_mux::Source::new(origin.consume(), stream))
+        .wait_recording_ready(source)
         .await
         .map_err(|error| ApiError::ServiceUnavailable {
             error_message: error.to_string(),
@@ -283,7 +299,10 @@ pub async fn start_recording(
     let _operation = state.media.recording_operation(&stream).await;
     let running = state.media.running_recording(&stream);
     recorded_videos::reconcile_recordings(
-        &mut *pool.get()?, &stream, session.principal.id, running.as_deref(),
+        &mut *pool.get()?,
+        &stream,
+        session.principal.id,
+        running.as_deref(),
     )?;
     if running.is_some() {
         return Err(ApiError::Conflict {
@@ -291,26 +310,14 @@ pub async fn start_recording(
         });
     }
     let video = recorded_videos::create(&mut *pool.get()?, &stream, session.principal.id)?;
-    // Resolve through the embedded relay's normal, permission-scoped subscriber view.
-    let grant = moq_auth::Grant::new(
-        Default::default(),
-        [stream.parse().expect("validated stream UUID")]
-            .into_iter()
-            .collect(),
-    );
-    let token = moq_relay::auth::Token::new(&format!("live/{}", video.channel_uuid), &grant);
-    let source = state
-        .cluster
-        .subscriber(&token)
-        .map(|origin| moq_mux::Source::new(origin.consume(), stream.clone()));
-    let started = match source {
-        Some(source) => {
+    let started = match recording_source(&state, &video.channel_uuid, &stream).await {
+        Ok(source) => {
             state
                 .media
                 .start_recording(&stream, &video.uuid, source, pool.get_ref().clone())
                 .await
         }
-        None => Err(anyhow::anyhow!("Recording source is not authorized")),
+        Err(error) => Err(error),
     };
     if let Err(error) = started {
         let video =
@@ -352,14 +359,18 @@ pub async fn stop_recording(
     let interrupted = matches!(video.status.as_str(), "recording" | "processing")
         && running.as_deref() != Some(uuid.as_str());
     recorded_videos::reconcile_recordings(
-        &mut *pool.get()?, &video.source_stream_uuid, session.principal.id, running.as_deref(),
+        &mut *pool.get()?,
+        &video.source_stream_uuid,
+        session.principal.id,
+        running.as_deref(),
     )?;
     let video = recorded_videos::find(&mut *pool.get()?, &uuid)?;
     if interrupted {
         // Return the terminal failed resource so the SDK can leave its Recording state.
         // This is an interrupted recording, never a successfully finalized replay.
         return Ok(HttpResponse::Ok().json(Body::new(
-            "Recording interrupted: its worker is no longer running", video,
+            "Recording interrupted: its worker is no longer running",
+            video,
         )));
     }
     if video.status != "recording" {
@@ -373,4 +384,32 @@ pub async fn stop_recording(
     // Stop waits for the HLS writer and its persisted ready/failed result.
     let video = recorded_videos::find(&mut *pool.get()?, &uuid)?;
     Ok(HttpResponse::Ok().json(Body::new("ok", video)))
+}
+
+// Resolve the recording through the same scoped subscriber view as the relay.
+async fn recording_source(
+    state: &RelayState,
+    channel: &str,
+    stream: &str,
+) -> anyhow::Result<moq_mux::Source> {
+    use anyhow::Context;
+    let grant = moq_auth::Grant::new(
+        moq_auth::Prefixes::default(),
+        [stream.parse::<moq_auth::Prefix>()?]
+            .into_iter()
+            .collect::<moq_auth::Prefixes>(),
+    );
+    let granted = moq_relay::auth::Granted::new(&format!("live/{channel}"), &grant)?;
+    let origin = state
+        .cluster
+        .subscriber(&granted)
+        .context("Recording source is not authorized")?
+        .consume();
+    let broadcast = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        origin.request(stream, None),
+    )
+    .await
+    .context("Timed out resolving recording source")??;
+    Ok(moq_mux::Source::new(origin, broadcast))
 }

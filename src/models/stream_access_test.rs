@@ -144,14 +144,14 @@ async fn visibility_covers_public_apis_and_direct_relay_grants() {
 
     let mut request = Request::new("test", moq_auth::Transport::Quic, "live/channel-a");
     let anonymous = decide(&request, &fixture.pool, &fixture.jwt).unwrap();
-    assert!(anonymous.subscribe.matches("public"));
-    assert!(!anonymous.subscribe.matches("private"));
-    assert!(anonymous.publish.is_empty());
+    assert!(anonymous.subscribe.path.matches("public"));
+    assert!(!anonymous.subscribe.path.matches("private"));
+    assert!(anonymous.publish.path.is_empty());
     request.query = Some(format!("jwt={}", fixture.token));
     let logged_in = decide(&request, &fixture.pool, &fixture.jwt).unwrap();
-    assert!(logged_in.subscribe.matches("private"));
-    assert!(!logged_in.subscribe.matches("other-private"));
-    assert!(logged_in.publish.is_empty());
+    assert!(logged_in.subscribe.path.matches("private"));
+    assert!(!logged_in.subscribe.path.matches("other-private"));
+    assert!(logged_in.publish.path.is_empty());
     // An authenticated account needs no invitation to view an account-only stream.
     let mut conn = fixture.pool.get().unwrap();
     assert!(!crate::db::stream_friends::read::is_stream_friend(&mut conn, 2, 2).unwrap());
@@ -167,10 +167,10 @@ async fn visibility_covers_public_apis_and_direct_relay_grants() {
     let checking = async {
         let mut request = auth.request(moq_auth::Transport::Quic, "live/channel-a");
         let anonymous = auth.admit(request.clone()).await.unwrap();
-        assert!(!anonymous.token().subscribe.matches("private"));
+        assert!(!anonymous.granted().subscribe.path.matches("private"));
         request.query = Some(format!("jwt={}", fixture.token));
         let logged_in = auth.admit(request).await.unwrap();
-        assert!(logged_in.token().subscribe.matches("private"));
+        assert!(logged_in.granted().subscribe.path.matches("private"));
         anonymous.close("done", Default::default());
         logged_in.close("done", Default::default());
     };

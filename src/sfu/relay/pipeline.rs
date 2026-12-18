@@ -34,8 +34,8 @@ impl VideoCodec {
         match self {
             Self::Vp8 => VideoFormat::Vp8,
             Self::Vp9 => VideoFormat::Vp9,
-            Self::H264 => VideoFormat::Avc3,
-            Self::H265 => VideoFormat::Hev1,
+            Self::H264 => VideoFormat::H264,
+            Self::H265 => VideoFormat::H265,
             Self::Av1 => VideoFormat::Av01,
         }
     }
@@ -99,24 +99,19 @@ impl MediaPipeline {
                 .static_pad("sink")
                 .unwrap();
             let guard = std::sync::Mutex::new(super::h264_guard::H264Guard::default());
-            pad.add_probe(
-                gst::PadProbeType::BUFFER,
-                move |_, info| {
-                    match info.data.as_mut() {
-                        Some(gst::PadProbeData::Buffer(buffer)) => {
-                            match guard.lock().unwrap().inspect(buffer) {
-                                Some(true) => {
-                                    buffer.make_mut().set_flags(gst::BufferFlags::DISCONT)
-                                }
-                                Some(false) => {}
-                                None => return gst::PadProbeReturn::Drop,
-                            }
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                match info.data.as_mut() {
+                    Some(gst::PadProbeData::Buffer(buffer)) => {
+                        match guard.lock().unwrap().inspect(buffer) {
+                            Some(true) => buffer.make_mut().set_flags(gst::BufferFlags::DISCONT),
+                            Some(false) => {}
+                            None => return gst::PadProbeReturn::Drop,
                         }
-                        _ => {}
                     }
-                    gst::PadProbeReturn::Ok
-                },
-            );
+                    _ => {}
+                }
+                gst::PadProbeReturn::Ok
+            });
         }
         let video = pipeline
             .by_name("video_in")
@@ -129,7 +124,10 @@ impl MediaPipeline {
             gst::PadProbeType::EVENT_UPSTREAM,
             move |_, info| {
                 if let Some(gst::PadProbeData::Event(event)) = info.data.as_ref() {
-                    if event.structure().is_some_and(|s| s.name() == "GstForceKeyUnit") {
+                    if event
+                        .structure()
+                        .is_some_and(|s| s.name() == "GstForceKeyUnit")
+                    {
                         let _ = keyframe_tx.try_send(());
                     }
                 }

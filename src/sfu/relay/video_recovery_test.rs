@@ -84,7 +84,7 @@ async fn missing_pts_recovers_on_keyframe_without_ending_publication() {
         push(frame(false, 1133, gst::BufferFlags::empty())).unwrap(),
         VideoOutcome::Published
     ));
-    track.finish().unwrap();
+    let _finished = track.finish().unwrap();
 }
 
 #[tokio::test]
@@ -122,7 +122,7 @@ async fn rewind_recovers_on_valid_keyframe_without_restarting_track() {
     assert!(matches!(push(true, 1066), VideoOutcome::Resync));
     assert!(matches!(push(true, 1200), VideoOutcome::Published));
     assert!(matches!(push(false, 1233), VideoOutcome::Published));
-    track.finish().unwrap();
+    let _finished = track.finish().unwrap();
 }
 
 #[tokio::test]
@@ -165,5 +165,5 @@ async fn discontinuity_waits_for_keyframe_and_invalid_payload_still_fails() {
         sample: gst::Sample::builder().buffer(&invalid).build()
     })
     .is_err());
-    track.finish().unwrap();
+    let _finished = track.finish().unwrap();
 }

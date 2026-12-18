@@ -32,23 +32,25 @@ or having it published does not by itself prevent a new recording. A still-runni
 recording/finalization task does. Stop addresses the video ID, not the source
 stream ID. The HLS writer persists duration, archive reference and the ready state.
 
-H.264 recordings read MoQ's aligned timeline and fetch the groups named by each
-completed record. The public `moq-mux` CMAF muxer derives each group's avcC and
-geometry from its own inline SPS/PPS, rather than pairing it with the live HLS
-rendition's cached init or the latest catalog dimensions. No transcoding or
-dependency patch is involved. Other video codecs retain the `moq-hls` cursor.
+Recordings use the MoQ 0.22 HLS segment cursors and their explicit background
+export driver. The driver is owned by the recording (or readiness probe) and
+aborted when that owner drops, including on errors. MoQ derives each rendition's
+CMAF initialization and segments; Shig persists them without transcoding or a
+dependency patch. The old moq-mux timeline API and custom adaptive writer have
+been replaced by the upstream HLS exporter.
 
-When decoder configuration changes at a keyframe, the recorder writes a new init
-file and an `EXT-X-MAP`, with an `EXT-X-DISCONTINUITY` on both video and audio.
-A change inside one source timeline span splits that span on the keyframe for
-both playlists. Original media timestamps are retained; audio is not restarted
-or independently rebased. Every saved segment contains one decoder configuration.
-Empty MoQ discontinuity groups are control markers, even when their timeline
-range is marked non-keyframe. They carry the discontinuity to the next media
-group; the recorder checks that group's actual H.264 payload for an IDR rather
-than rejecting the whole range based on its first group's metadata.
-Stopping drains no new timeline records, but completes any disk write in progress;
-ending the source drains the already published timeline through held track handles.
+A decoder configuration change retires the old rendition and starts a new one.
+The recorder drains the retired cursor, writes each revision's own initialization
+and media files, and combines revisions of the same rendition into one VOD
+playlist. Configuration changes and recovery after a reported gap add a shared
+`EXT-X-DISCONTINUITY` to audio and video on the segment grid. Original media
+timestamps are retained; audio is not restarted or independently rebased.
+Missing media reported by the exporter is represented by `EXT-X-GAP`, without
+inventing a media file. A recording containing no complete video segment fails.
+Playlists are accumulated from saved segments, so a long recording does not
+depend on the exporter's bounded live playlist retaining its entire history.
+Stopping completes any disk write in progress; natural source completion drains
+remaining finalized segments before the VOD playlists are written.
 
 Each active recording retains its Tokio task handle as well as its result channel.
 Task liveness, not a stored `recording` status or a missing result, decides whether

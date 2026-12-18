@@ -27,7 +27,7 @@ fn large_video_group_requests_keyframe_before_the_library_limit() {
     assert!(!group.observe(true, 1024, start));
     assert!(group.observe(
         false,
-        (moq_net::group::MAX_CACHE_BYTES / 2) as usize,
+        (super::video_group::VIDEO_GROUP_BYTE_BUDGET / 2) as usize,
         start + Duration::from_millis(100)
     ));
 }
@@ -77,7 +77,7 @@ async fn repeated_video_groups_can_publish_more_than_one_group_limit() {
     let mut keyframe = true;
     let mut requests = 0;
     // Cross several cache limits without relying on periodic requests.
-    let frame_count = (moq_net::group::MAX_CACHE_BYTES as u64 / (256 * 1024)) * 4;
+    let frame_count = (super::video_group::VIDEO_GROUP_BYTE_BUDGET as u64 / (256 * 1024)) * 4;
     for index in 0..frame_count.max(200) {
         let pts = Duration::from_millis(index * 33);
         let frame = if keyframe { key.clone() } else { delta.clone() };
@@ -93,7 +93,7 @@ async fn repeated_video_groups_can_publish_more_than_one_group_limit() {
         requests += usize::from(request);
     }
     assert!(requests >= 3);
-    import.finish().unwrap();
+    let _finished = import.finish().unwrap();
 }
 
 fn config(codec: VideoCodec) -> PipelineConfig {
@@ -109,12 +109,21 @@ fn config(codec: VideoCodec) -> PipelineConfig {
 
 #[test]
 fn upstream_keyframe_requests_reach_publisher_for_every_video_codec() {
-    for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+    for codec in [
+        VideoCodec::Vp8,
+        VideoCodec::Vp9,
+        VideoCodec::H264,
+        VideoCodec::H265,
+        VideoCodec::Av1,
+    ] {
         let mut pipeline = MediaPipeline::start(config(codec)).unwrap();
         let event = gst::event::CustomUpstream::new(gst::Structure::new_empty("GstForceKeyUnit"));
         // Delivery to the probe is what matters; appsrc may reject the event afterwards.
         let _ = pipeline.video.static_pad("src").unwrap().send_event(event);
-        assert!(pipeline.keyframe_requests.try_recv().is_ok(), "codec={codec:?}");
+        assert!(
+            pipeline.keyframe_requests.try_recv().is_ok(),
+            "codec={codec:?}"
+        );
         pipeline.stop().unwrap();
     }
 }
@@ -178,16 +187,22 @@ async fn depayload(codec: VideoCodec, encoder: &str, payloader: &str) {
         .await
         .unwrap();
     super::publisher::publish_frame(&mut import, frame).unwrap();
-    import.finish().unwrap();
+    let _finished = import.finish().unwrap();
     let mut output = moq_mux::container::Consumer::new(
         subscriber,
-        moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+        moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
     );
     let published = tokio::time::timeout(Duration::from_secs(3), output.read())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    let moq_mux::container::Read::Frame {
+        frame: published, ..
+    } = published
+    else {
+        panic!("expected a media frame")
+    };
     assert!(published.keyframe);
     // H264 is converted by moq-mux from Annex B to its advertised AVC container format.
     if !matches!(codec, VideoCodec::H264) {
@@ -426,7 +441,7 @@ fn media(video: bool) -> crate::sfu::media::Media {
 #[tokio::test]
 async fn publisher_delivers_frames_and_can_stop_and_restart() {
     let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-    let driver = tokio::spawn(moq_net::time::run(driver));
+    let driver = tokio::spawn(moq_net::clock::run(driver));
     let mut announcements = origin.consume().announced();
     for _ in 0..2 {
         let video = media(true);
@@ -454,8 +469,8 @@ async fn publisher_delivers_frames_and_can_stop_and_restart() {
             .await
             .unwrap()
             .unwrap();
-        assert!(announced.kind.is_active());
-        let broadcast = origin.consume().request_broadcast("test").await.unwrap();
+        assert!(matches!(announced, moq_net::announce::Event::Present(_)));
+        let broadcast = origin.consume().request("test", None).await.unwrap();
         let subscriber = broadcast
             .track("video")
             .unwrap()
@@ -487,13 +502,16 @@ async fn publisher_delivers_frames_and_can_stop_and_restart() {
             .unwrap();
         let mut output = moq_mux::container::Consumer::new(
             subscriber,
-            moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+            moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
         );
         let frame = tokio::time::timeout(Duration::from_secs(3), output.read())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        let moq_mux::container::Read::Frame { frame, .. } = frame else {
+            panic!("expected a media frame")
+        };
         assert!(frame.keyframe);
         assert_eq!(
             frame.payload.as_ref(),
@@ -509,7 +527,7 @@ async fn publisher_delivers_frames_and_can_stop_and_restart() {
             .await
             .unwrap()
             .unwrap();
-        assert!(!retracted.kind.is_active());
+        assert!(matches!(retracted, moq_net::announce::Event::Absent(_)));
     }
     drop(announcements);
     drop(origin);

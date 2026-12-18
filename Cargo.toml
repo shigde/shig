@@ -34,7 +34,7 @@ jsonwebtoken = "^9.3.0"
 lettre = { version = "0.11.11", features = ["tokio1", "tokio1-native-tls"] }
 handlebars = "^6.3.0"
 tokio = { version = "^1.4", features = ["full"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 clap = { version = "^4.5.23", features = ["derive"] }
 toml = "^0.5.2"
 serde = { version = "^1.0.219", features = ["derive"] }
@@ -72,16 +72,19 @@ rtc-sdp = { version = "0.21.4" }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 ## MoQ
-moq-auth = "0.2.4"
-moq-tokio = { version = "0.19.38", features = ["iroh"] }
-moq-relay = "0.17.18"
-moq-hls = { version = "=0.5.25", default-features = false }
-moq-net = "0.3.24"
-moq-mux = "0.10.25"
+moq-auth = "0.22.3"
+moq-tokio = { version = "0.22.3" }
+moq-relay = "0.22.3"
+moq-hls = { version = "=0.22.4", default-features = false, features = ["async"] }
+moq-net = { version = "0.22.3", features = ["async"] }
+moq-mux = { version = "0.22.4", features = ["async"] }
 gstreamer = { version = "0.25", features = ["v1_24"] }
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
 
 ## Monitoring
 sysinfo = "0.39.6"
 prometheus = "0.13.4"
+
+[dev-dependencies]
+mp4-atom = "0.17.1"
 
