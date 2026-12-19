@@ -1,5 +1,5 @@
 use actix_multipart::form::MultipartForm;
-use actix_web::{delete, get, post, put, web, HttpResponse};
+use actix_web::{delete, get, patch, post, put, web, HttpResponse};
 use crate::db::DbPool;
 use crate::files::FilesConfig;
 use crate::models::auth::session::Session;
@@ -58,4 +58,30 @@ pub async fn update_stream(
         Ok(stream) => Ok(HttpResponse::Ok().json(Body::new(MESSAGE_OK, stream))),
         Err(err) => Err(err),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackSettings {
+    pub playback_delay: String,
+}
+
+#[patch("/{uuid}/playback")]
+pub async fn set_playback_settings(
+    pool: web::Data<DbPool>,
+    path: web::Path<String>,
+    session: web::ReqData<Session>,
+    settings: web::Json<PlaybackSettings>,
+) -> Result<HttpResponse, ApiError> {
+    use crate::db::{stream_playback_settings, streams::read::find_full_stream_by_uuid};
+    if !stream_playback_settings::valid(&settings.playback_delay) {
+        return Err(ApiError::BadRequest { error_message: "Unsupported playback delay".into() });
+    }
+    let mut conn = pool.get()?;
+    let stream = find_full_stream_by_uuid(&mut conn, path.into_inner())?;
+    if stream.stream.user_id != session.principal.id {
+        return Err(ApiError::Forbidden { error_message: "Only the stream owner can change playback settings".into() });
+    }
+    stream_playback_settings::set(&mut conn, stream.stream.id, &settings.playback_delay)?;
+    Ok(HttpResponse::Ok().json(Body::new(MESSAGE_OK, serde_json::json!({"playbackDelay": settings.playback_delay}))))
 }
