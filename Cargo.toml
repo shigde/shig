@@ -2,7 +2,7 @@
 members = ["crates/media-bridge"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.12.1"
 edition = "2021"
 description = "Shig enables distributed live streams via the Ferdivers"
 license = "AGPL-3.0"
