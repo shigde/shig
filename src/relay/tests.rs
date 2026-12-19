@@ -27,19 +27,22 @@ fn embedded_publication_announcements_fingerprint_and_shutdown() {
 async fn check_embedded_relay() {
     let mut config = RelayConfig::default();
     config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-    config.iroh.enabled = Some(false);
-    config.auth.public.push("live/**".parse().unwrap());
-    config.drain_timeout = Duration::ZERO;
+    config.auth.public.push("live".parse().unwrap());
+    config.drain_timeout = Some(Duration::ZERO.into());
     let server = new_relay_server(config).await.unwrap();
-    let token = moq_relay::auth::Token::new(
+    let token = moq_relay::auth::Granted::new(
         "live/channel",
         &moq_auth::Grant::new(
-            ["**".parse().unwrap()].into_iter().collect(),
-            Default::default(),
+            ["".parse().unwrap()]
+                .into_iter()
+                .collect::<moq_auth::Prefixes>(),
+            moq_auth::Prefixes::default(),
         ),
-    );
+    )
+    .unwrap();
     let origin = server.state.cluster.publisher(&token).unwrap();
-    let broadcast = origin.publish("stream", Default::default()).unwrap();
+    let route = origin.route("stream", Default::default()).unwrap();
+    let broadcast = route.broadcast().clone();
 
     let app = web_test::init_service(
         App::new()

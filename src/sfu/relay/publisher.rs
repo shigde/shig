@@ -123,12 +123,15 @@ impl HangPublisher {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let mut broadcast = self.origin.publish(&self.name, Default::default())?;
+        let route = self.origin.route(self.name.as_str(), Default::default())?;
+        let mut broadcast = route.broadcast().clone();
         let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
         // Keep the initial catalog pending until both track importers have been reserved.
         let reservation = catalog.reserve();
         let mut video = Track::video(
-            broadcast.reserve_track("video")?,
+            broadcast
+                .reserve_track("video")
+                .ok_or_else(|| anyhow::anyhow!("Video track is already reserved"))?,
             catalog.reserve(),
             VideoInit::new(self.video_codec.format(), Bytes::new()),
         )?;
@@ -136,7 +139,9 @@ impl HangPublisher {
             moq_mux::codec::opus::Config::new(48_000, self.audio.capability.channels as u32)
                 .encode()?;
         let mut audio = Track::audio(
-            broadcast.reserve_track("audio")?,
+            broadcast
+                .reserve_track("audio")
+                .ok_or_else(|| anyhow::anyhow!("Audio track is already reserved"))?,
             catalog.reserve(),
             AudioInit::new(AudioFormat::Opus, opus_head),
         )?;
@@ -152,9 +157,8 @@ impl HangPublisher {
         keyframe_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let live_keyframes = self.video.purpose == crate::sfu::media::MediaPurpose::STREAM;
         let period = super::video_group::LIVE_KEYFRAME_INTERVAL;
-        let mut live_keyframe_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + period, period,
-        );
+        let mut live_keyframe_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         live_keyframe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut diagnostics = if matches!(self.video_codec, VideoCodec::H264) {
             match self.diagnostics_directory.as_deref() {
@@ -259,8 +263,8 @@ impl HangPublisher {
         // A failed group can also make finish fail. Preserve the original write
         // error, including its track and group counters, after cleaning up both.
         result?;
-        video_finished?;
-        audio_finished?;
+        let _video_finished = video_finished?;
+        let _audio_finished = audio_finished?;
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ use actix::{
     ResponseActFuture, WrapFuture,
 };
 use derive_more::Display;
-use moq_relay::auth::Token as AuthToken;
+use moq_relay::auth::Granted as AuthToken;
 use std::collections::HashMap;
 use std::time::Duration;
 use crate::sfu::rtc::data_channel::HostStatus;

@@ -1,5 +1,9 @@
 use std::time::{Duration, Instant};
 
+// Application GOP budgets; upstream cache limits are private and may change.
+pub(super) const VIDEO_GROUP_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
+const VIDEO_GROUP_FRAME_BUDGET: usize = 8192;
+
 // Periodic refresh for the composed stream only. Startup and loss recovery
 // keep their independent requests and shared PLI rate limit.
 pub(super) const LIVE_KEYFRAME_INTERVAL: Duration = Duration::from_secs(4);
@@ -70,8 +74,8 @@ impl VideoGroup {
                 let growth = reserve.as_secs_f64() / age.as_secs_f64().max(0.1);
                 let projected_bytes = self.bytes as f64 * (1.0 + growth);
                 let projected_frames = self.frames as f64 * (1.0 + growth);
-                projected_bytes >= moq_net::group::MAX_CACHE_BYTES as f64 * 0.75
-                    || projected_frames >= moq_net::group::MAX_GROUP_FRAMES as f64 * 0.75
+                projected_bytes >= VIDEO_GROUP_BYTE_BUDGET as f64 * 0.75
+                    || projected_frames >= VIDEO_GROUP_FRAME_BUDGET as f64 * 0.75
             }
         };
         let retry = self

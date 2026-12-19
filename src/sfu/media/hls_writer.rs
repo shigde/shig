@@ -1,8 +1,8 @@
-//! Persist HLS using MoQ's timeline, CMAF muxer, and playlist helpers.
+//! Persist finalized MoQ HLS segments, including rendition reconfiguration.
 use anyhow::{bail, ensure, Context};
 use moq_hls::export::{master, renditions::Event, Broadcaster, Kind, Rendition};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -10,11 +10,9 @@ use std::{
 use tokio::{fs, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-#[path = "adaptive.rs"]
-mod adaptive;
-
 pub(super) struct HlsWriter {
-    adaptive: Option<adaptive::Prepared>,
+    // Dropping readiness probes, failed starts, or recordings also stops the driver.
+    _driver: tokio_util::task::AbortOnDropHandle<()>,
     broadcaster: Arc<Broadcaster>,
     directory: PathBuf,
     after: u64,
@@ -22,66 +20,64 @@ pub(super) struct HlsWriter {
 
 struct SavedRendition {
     rendition: Arc<Rendition>,
-    uri: String,
+    relative: String,
+    index: usize,
     duration: Duration,
+    playlist: String,
+    target_duration: u64,
+    first: Option<u64>,
+    breaks: BTreeSet<u64>,
+    media_segments: usize,
 }
 
 impl HlsWriter {
     pub async fn open(source: moq_mux::Source, directory: PathBuf) -> anyhow::Result<Self> {
-        let prepare_started = Instant::now();
-        let prepared = Self::prepare(source.clone()).await;
-        crate::metrics::recorder::preparation_finished(
-            prepare_started.elapsed(),
-            prepared.is_err(),
-        );
-        let (broadcaster, after) = prepared?;
-        let adaptive = adaptive::prepare(&source).await?;
-        // Only an actual recording creates a directory; never create the configured root here.
+        let started = Instant::now();
+        let prepared = Self::prepare(source).await;
+        crate::metrics::recorder::preparation_finished(started.elapsed(), prepared.is_err());
+        let (broadcaster, after, driver) = prepared?;
         fs::create_dir(&directory)
             .await
             .context("Cannot create recording directory")?;
         Ok(Self {
-            adaptive,
             broadcaster,
-            directory,
             after,
+            _driver: driver,
+            directory,
         })
     }
 
     pub(super) async fn prepare(
         source: moq_mux::Source,
-    ) -> anyhow::Result<(Arc<Broadcaster>, u64)> {
-        // Retain timeline metadata for the entire recording, rather than the live 16s window.
-        // Media bytes are still fetched and written one segment at a time.
-        let mut config = moq_hls::export::Config::default();
-        config.window = Duration::MAX;
-        let broadcaster =
-            tokio::time::timeout(Duration::from_secs(10), Broadcaster::new(source, config))
-                .await
-                .context("Timed out resolving recording source")??;
+    ) -> anyhow::Result<(
+        Arc<Broadcaster>,
+        u64,
+        tokio_util::task::AbortOnDropHandle<()>,
+    )> {
+        let (broadcaster, driver) = Broadcaster::new(source, Default::default());
+        let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(driver.run()));
         tokio::time::timeout(Duration::from_secs(10), broadcaster.ready())
             .await
             .context("Timed out waiting for HLS media")?;
         ensure!(!broadcaster.is_closed(), "Recording source is closed");
-        // Segment numbers are shared by every rendition. Establish one common start
-        // boundary before returning, including when an inline codec must build its init.
         let mut renditions = broadcaster.renditions();
         let after = tokio::time::timeout(Duration::from_secs(15), async {
-            while let Some(event) = renditions.next().await {
+            while let Some(event) = renditions.next().await? {
                 let Event::Added(rendition) = event else {
                     continue;
                 };
                 if !matches!(rendition.kind, Kind::Video) {
                     continue;
                 }
-                // An advertised rendition is not necessarily initialized yet. The cursor
-                // waits for actual media and bootstraps the inline H.264 parameter sets.
                 let mut segments = rendition.segments();
-                while segments.next().await?.is_some() {
+                while let Some(segment) = segments.next().await? {
                     if let Some(playlist) = rendition.playlist(None).await? {
                         if let Some(after) = last_segment(&playlist) {
                             return Ok(after);
                         }
+                    }
+                    if segment.media.is_some() {
+                        return Ok(segment.segment);
                     }
                 }
             }
@@ -89,16 +85,12 @@ impl HlsWriter {
         })
         .await
         .context("Timed out waiting for HLS recording readiness")??;
-        Ok((broadcaster, after))
+        Ok((Arc::new(broadcaster), after, driver))
     }
 
-    pub async fn run(mut self, stop: CancellationToken) -> anyhow::Result<u64> {
+    pub async fn run(self, stop: CancellationToken) -> anyhow::Result<u64> {
         let _active = crate::metrics::recorder::ActiveRecording::start();
-        let result = if let Some(prepared) = self.adaptive.take() {
-            adaptive::record(&self, prepared, stop.clone()).await
-        } else {
-            self.record(stop.clone()).await
-        };
+        let result = self.record(stop.clone()).await;
         if result.is_err() {
             crate::metrics::recorder::recording_failed();
         }
@@ -112,60 +104,128 @@ impl HlsWriter {
         let mut saved = Vec::new();
         let mut index = 0;
         loop {
-            tokio::select! {
-                biased;
+            tokio::select! { biased;
                 _ = stop.cancelled() => break,
-                result = workers.join_next(), if !workers.is_empty() => {
-                    saved.push(result.context("Missing HLS worker")???);
-                    // The media timeline can end before the catalog subscription closes.
-                    if workers.is_empty() { break; }
-                }
-                event = events.next() => match event {
+                event = events.next() => match event? {
                     Some(Event::Added(rendition)) => {
                         let relative = format!("track-{index}");
-                        index += 1;
                         let directory = self.directory.join(&relative);
                         let stop = stop.clone();
-                        // Do not include already completed live segments from before Record.
                         let after = self.after;
-                        workers.spawn(async move {
-                            record_rendition(rendition, directory, relative, after, stop).await
-                        });
+                        let revision = index;
+                        workers.spawn(async move { record_rendition(rendition, directory, relative, revision, after, stop).await });
+                        index += 1;
                     }
-                    Some(Event::Removed { .. }) => {
-                        bail!("Source rendition changed during recording");
-                    }
+                    // The retired rendition's cursor drains its tail. A replacement gets
+                    // its own init/media files and is joined below under the same name.
+                    Some(Event::Removed { .. }) => {},
                     None => break,
-                    _ => {}
+                    _ => {},
+                },
+                result = workers.join_next(), if !workers.is_empty() => {
+                    saved.push(result.context("Missing HLS worker")???);
                 }
             }
         }
-        // On a natural source end, drain the library's remaining completed segments.
-        // On an explicit stop, workers finish any disk write already in progress.
         while let Some(result) = workers.join_next().await {
             saved.push(result??);
         }
-        ensure!(!saved.is_empty(), "No HLS media was recorded");
+        saved.retain(|part| part.first.is_some());
+        ensure!(!saved.is_empty(), "No complete HLS segment was recorded");
+        ensure!(
+            saved
+                .iter()
+                .any(|part| matches!(part.rendition.kind, Kind::Video) && part.media_segments > 0),
+            "No complete video segment was recorded"
+        );
+        saved.sort_by_key(|part| part.index);
+        let mut tracks = BTreeMap::<(bool, String), Vec<SavedRendition>>::new();
+        for part in saved {
+            tracks
+                .entry((
+                    matches!(part.rendition.kind, Kind::Video),
+                    part.rendition.name.clone(),
+                ))
+                .or_default()
+                .push(part);
+        }
+        let mut breaks = BTreeSet::new();
+        for parts in tracks.values() {
+            for (revision, part) in parts.iter().enumerate() {
+                breaks.extend(part.breaks.iter().copied());
+                if revision > 0 {
+                    breaks.extend(part.first);
+                }
+            }
+        }
         let mut video = Vec::new();
         let mut audio = Vec::new();
         let mut duration = Duration::ZERO;
-        for saved in saved {
-            duration = duration.max(saved.duration);
-            let rendition = saved.rendition;
-            match rendition.kind {
-                Kind::Video => video.push(master::VideoVariant {
-                    uri: saved.uri,
-                    bandwidth: rendition.bandwidth(),
-                    width: rendition.width,
-                    height: rendition.height,
-                    codec: rendition.codec.clone(),
-                }),
-                Kind::Audio => audio.push(master::AudioVariant {
-                    uri: saved.uri,
-                    name: rendition.name.clone(),
-                    bandwidth: rendition.bandwidth(),
-                    codec: rendition.codec.clone(),
-                }),
+        for ((is_video, name), parts) in tracks {
+            let first = &parts[0];
+            let relative = &first.relative;
+            let mut playlist = format!(
+                "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
+                parts.iter().map(|p| p.target_duration).max().unwrap(),
+                first.first.unwrap()
+            );
+            let mut track_duration = Duration::ZERO;
+            let mut width = None;
+            let mut height = None;
+            for part in &parts {
+                // Every revision owns its files; references stay valid after the live
+                // library window has evicted those segments or the rendition is replaced.
+                let prefix = format!("../{}/", part.relative);
+                let lines: Vec<_> = part.playlist.lines().collect();
+                for (i, line) in lines.iter().copied().enumerate() {
+                    if line == "#EXT-X-DISCONTINUITY" {
+                        continue;
+                    }
+                    if line.starts_with("#EXTINF:")
+                        && lines
+                            .get(i + 1)
+                            .and_then(|line| segment_number(line))
+                            .is_some_and(|number| {
+                                breaks.contains(&number) && number > first.first.unwrap()
+                            })
+                    {
+                        playlist.push_str("#EXT-X-DISCONTINUITY\n");
+                    }
+                    if let Some(uri) = line
+                        .strip_prefix("#EXT-X-MAP:URI=\"")
+                        .and_then(|v| v.strip_suffix('"'))
+                    {
+                        playlist.push_str(&format!("#EXT-X-MAP:URI=\"{prefix}{uri}\"\n"));
+                    } else if line.ends_with(".m4s") {
+                        playlist.push_str(&format!("{prefix}{line}\n"));
+                    } else {
+                        playlist.push_str(line);
+                        playlist.push('\n');
+                    }
+                }
+                track_duration += part.duration;
+                width = width.max(part.rendition.width);
+                height = height.max(part.rendition.height);
+            }
+            playlist.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST\n");
+            write_playlist(&self.directory.join(relative).join("media.m3u8"), &playlist).await?;
+            duration = duration.max(track_duration);
+            let uri = format!("{relative}/media.m3u8");
+            if is_video {
+                video.push(master::VideoVariant {
+                    uri,
+                    bandwidth: first.rendition.bandwidth(),
+                    width,
+                    height,
+                    codec: first.rendition.codec.clone(),
+                });
+            } else {
+                audio.push(master::AudioVariant {
+                    uri,
+                    name,
+                    bandwidth: first.rendition.bandwidth(),
+                    codec: first.rendition.codec.clone(),
+                });
             }
         }
         write_playlist(
@@ -181,18 +241,28 @@ async fn record_rendition(
     rendition: Arc<Rendition>,
     directory: PathBuf,
     relative: String,
+    index: usize,
     after: u64,
     stop: CancellationToken,
 ) -> anyhow::Result<SavedRendition> {
     let mut cursor = rendition.segments();
-    let mut saved = BTreeSet::new();
-    let mut duration = Duration::ZERO;
-    let mut init_name = None;
+    let mut result = SavedRendition {
+        rendition: rendition.clone(),
+        relative,
+        index,
+        duration: Duration::ZERO,
+        playlist: String::new(),
+        target_duration: 1,
+        first: None,
+        breaks: BTreeSet::new(),
+        media_segments: 0,
+    };
+    let mut previous_discontinuity = None;
+    let mut init = None;
     fs::create_dir(&directory).await?;
     fs::create_dir(directory.join("seg")).await?;
     loop {
-        let segment = tokio::select! {
-            biased;
+        let segment = tokio::select! { biased;
             _ = stop.cancelled() => break,
             segment = cursor.next() => segment?,
         };
@@ -200,120 +270,69 @@ async fn record_rendition(
         if segment.segment <= after {
             continue;
         }
-        let segment_processing_started = Instant::now();
-        let playlist = rendition
-            .media_playlist(None)
-            .context("Missing HLS playlist")?;
-        let name = playlist
-            .lines()
-            .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\"")?.strip_suffix('"'))
-            .context("Missing HLS initialization URI")?;
-        ensure!(
-            !name.contains('/') && name.starts_with("init.") && name.ends_with(".mp4"),
-            "Invalid HLS initialization URI"
-        );
-        if let Some(previous) = &init_name {
-            ensure!(
-                previous == name,
-                "Source initialization changed during recording"
-            );
-        } else {
-            let init = cursor
-                .init()
-                .await?
-                .context("Missing HLS initialization segment")?;
-            fs::write(directory.join(name), init).await?;
-            init_name = Some(name.to_owned());
+        let started = Instant::now();
+        let media = segment.media;
+        let current_init = cursor
+            .init()
+            .await?
+            .context("Missing HLS initialization segment")?;
+        if previous_discontinuity.is_some_and(|previous| previous != segment.discontinuity) {
+            result.breaks.insert(segment.segment);
         }
-        let media_bytes = segment.media.len();
-        let write_started = Instant::now();
-        match fs::write(
-            directory
-                .join("seg")
-                .join(format!("{}.m4s", segment.segment)),
-            segment.media,
-        )
-        .await
-        {
-            Ok(()) => {
-                crate::metrics::recorder::segment_written(media_bytes, write_started.elapsed());
-                crate::metrics::recorder::segment_processed(segment_processing_started.elapsed());
-            }
-            Err(error) => {
+        previous_discontinuity = Some(segment.discontinuity);
+        if init.as_ref() != Some(&current_init) {
+            let name = format!("init.{}.mp4", segment.segment);
+            fs::write(directory.join(&name), &current_init).await?;
+            result
+                .playlist
+                .push_str(&format!("#EXT-X-MAP:URI=\"{name}\"\n"));
+            init = Some(current_init);
+        }
+        if let Some(media) = media {
+            result.media_segments += 1;
+            let write_started = Instant::now();
+            if let Err(error) = fs::write(
+                directory.join(format!("seg/{}.m4s", segment.segment)),
+                &media,
+            )
+            .await
+            {
                 crate::metrics::recorder::segment_write_failed();
                 return Err(error).context("Cannot persist HLS media segment");
             }
+            crate::metrics::recorder::segment_written(media.len(), write_started.elapsed());
+        } else {
+            result.playlist.push_str("#EXT-X-GAP\n");
+            if let Some(next) = segment.segment.checked_add(1) {
+                result.breaks.insert(next);
+            }
         }
-        saved.insert(segment.segment);
-        duration += segment.duration;
+        crate::metrics::recorder::segment_processed(started.elapsed());
+        result.first.get_or_insert(segment.segment);
+        result.duration += segment.duration;
+        result.target_duration = result
+            .target_duration
+            .max(segment.duration.as_secs_f64().ceil() as u64);
+        result.playlist.push_str(&format!(
+            "#EXTINF:{:.5},\nseg/{}.m4s\n",
+            segment.duration.as_secs_f64(),
+            segment.segment
+        ));
     }
-    let playlist = rendition
-        .media_playlist(None)
-        .context("Missing final HLS playlist")?;
-    let playlist = finish_playlist(&playlist, &saved)?;
-    write_playlist(&directory.join("media.m3u8"), &playlist).await?;
-    Ok(SavedRendition {
-        rendition,
-        uri: format!("{relative}/media.m3u8"),
-        duration,
-    })
+    Ok(result)
 }
 
 fn segment_number(uri: &str) -> Option<u64> {
-    uri.strip_prefix("seg/")?.strip_suffix(".m4s")?.parse().ok()
+    uri.strip_prefix("seg/")?
+        .strip_suffix(".m4s")?
+        .rsplit('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn last_segment(playlist: &str) -> Option<u64> {
     playlist.lines().filter_map(segment_number).max()
-}
-
-/// Keep moq-hls's playlist syntax, timing, gaps and discontinuities. Trim to the
-/// files actually captured and end this recording without ending the live source.
-fn finish_playlist(playlist: &str, saved: &BTreeSet<u64>) -> anyhow::Result<String> {
-    let first = *saved
-        .first()
-        .context("No complete HLS segment was recorded")?;
-    let last = *saved.last().unwrap();
-    let mut out = String::new();
-    let mut block = String::new();
-    let mut listed = BTreeSet::new();
-    for line in playlist.lines() {
-        if let Some(number) = segment_number(line) {
-            if (first..=last).contains(&number) {
-                ensure!(
-                    saved.contains(&number) || block.lines().any(|l| l == "#EXT-X-GAP"),
-                    "HLS segment {number} was lost before it could be recorded"
-                );
-                out.push_str(&block);
-                out.push_str(line);
-                out.push('\n');
-                if saved.contains(&number) {
-                    listed.insert(number);
-                }
-            }
-            block.clear();
-        } else if line.starts_with("#EXTINF:")
-            || line == "#EXT-X-GAP"
-            || line == "#EXT-X-DISCONTINUITY"
-        {
-            block.push_str(line);
-            block.push('\n');
-        } else if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
-            out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n"));
-        } else if line != "#EXT-X-ENDLIST"
-            && !line.starts_with("#EXT-X-PLAYLIST-TYPE:")
-            && !line.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    ensure!(
-        &listed == saved,
-        "Recorded segments are missing from the HLS timeline"
-    );
-    out.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST\n");
-    Ok(out)
 }
 
 async fn write_playlist(path: &Path, contents: &str) -> anyhow::Result<()> {
@@ -330,31 +349,11 @@ mod resolution_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    const PLAYLIST: &str = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.abc.mp4\"\n#EXTINF:2.00000,\nseg/10.m4s\n#EXTINF:2.00000,\nseg/11.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:2.00000,\nseg/12.m4s\n#EXTINF:2.00000,\nseg/13.m4s\n";
-
-    #[test]
-    fn recording_playlist_only_lists_saved_span_and_ends_independently() {
-        let result = finish_playlist(PLAYLIST, &[11, 12].into()).unwrap();
-        assert!(result.contains("#EXT-X-MEDIA-SEQUENCE:11\n"));
-        assert!(result.contains("#EXT-X-MAP:URI=\"init.abc.mp4\""));
-        assert!(!result.contains("seg/10.m4s"));
-        assert!(!result.contains("seg/13.m4s"));
-        assert!(result.contains("#EXT-X-DISCONTINUITY\n#EXTINF:2.00000,\nseg/12.m4s"));
-        assert!(result.ends_with("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST\n"));
-    }
-
-    #[test]
-    fn missing_media_cannot_be_advertised_as_a_ready_recording() {
-        assert!(finish_playlist(PLAYLIST, &[10, 12].into()).is_err());
-        assert!(finish_playlist(PLAYLIST, &BTreeSet::new()).is_err());
-    }
-
     #[tokio::test]
     async fn waits_for_initial_video_media_without_creating_a_recording_directory() {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin
-            .publish("live/preparing", Default::default())
-            .unwrap();
+        let route = origin.route("live/preparing", Default::default()).unwrap();
+        let mut broadcast = route.broadcast().clone();
         let catalog =
             moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
         let mut track = moq_mux::import::Track::video(
@@ -363,7 +362,14 @@ mod tests {
             moq_mux::import::VideoInit::new(moq_mux::import::VideoFormat::Vp8, bytes::Bytes::new()),
         )
         .unwrap();
-        let source = moq_mux::Source::new(origin.consume(), "live/preparing");
+        let source = moq_mux::Source::new(
+            origin.consume(),
+            origin
+                .consume()
+                .request("live/preparing", None)
+                .await
+                .unwrap(),
+        );
         let mut preparing = tokio::spawn(HlsWriter::prepare(source));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut preparing)
@@ -381,7 +387,7 @@ mod tests {
                 .unwrap();
             tokio::task::yield_now().await;
         }
-        let (broadcaster, _) = tokio::time::timeout(Duration::from_secs(5), preparing)
+        let (broadcaster, _, _driver) = tokio::time::timeout(Duration::from_secs(5), preparing)
             .await
             .unwrap()
             .unwrap()
@@ -395,7 +401,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("shig-hls-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).await.unwrap();
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin.publish("live/test", Default::default()).unwrap();
+        let route = origin.route("live/test", Default::default()).unwrap();
+        let mut broadcast = route.broadcast().clone();
         let mut catalog =
             moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
         let mut track = moq_mux::import::Track::video(
@@ -418,7 +425,10 @@ mod tests {
             push(&mut track, second);
         }
         let writer = HlsWriter::open(
-            moq_mux::Source::new(origin.consume(), "live/test"),
+            moq_mux::Source::new(
+                origin.consume(),
+                origin.consume().request("live/test", None).await.unwrap(),
+            ),
             root.join("first"),
         )
         .await
@@ -471,7 +481,10 @@ mod tests {
         }
         // Another recording uses the same live source and completes on source shutdown.
         let second = HlsWriter::open(
-            moq_mux::Source::new(origin.consume(), "live/test"),
+            moq_mux::Source::new(
+                origin.consume(),
+                origin.consume().request("live/test", None).await.unwrap(),
+            ),
             root.join("second"),
         )
         .await
@@ -493,7 +506,7 @@ mod tests {
         })
         .await
         .unwrap();
-        track.finish().unwrap();
+        let _finished = track.finish().unwrap();
         catalog.finish().unwrap();
         broadcast.close();
         assert!(

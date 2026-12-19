@@ -44,10 +44,10 @@ pub(crate) async fn announced_prefix(
         if !scheme.eq_ignore_ascii_case("bearer") {
             return Err(ErrorUnauthorized("invalid authorization scheme"));
         }
-        admission.token = Some(moq_auth::Token {
-            kind: moq_auth::Token::OUT_OF_BAND,
-            value: token.trim().as_bytes().to_vec(),
-        });
+        admission.token = Some(moq_auth::Token::new(
+            moq_auth::Token::OUT_OF_BAND,
+            token.trim().as_bytes().to_vec(),
+        ));
     }
     if !request.query_string().is_empty() {
         admission.query = Some(request.query_string().to_string());
@@ -57,14 +57,14 @@ pub(crate) async fn announced_prefix(
         .admit(admission)
         .await
         .map_err(|_| ErrorUnauthorized("invalid token"))?;
-    let Some(origin) = state.cluster.subscriber(lease.token()) else {
+    let Some(origin) = state.cluster.subscriber(lease.granted()) else {
         lease.close("unauthorized", Default::default());
         return Err(ErrorUnauthorized("unauthorized"));
     };
     let mut announcements = origin.consume().announced();
     let mut broadcasts = Vec::new();
     while let Some(update) = announcements.try_next() {
-        if update.kind.is_active() {
+        if let moq_net::announce::Event::Present(update) = update {
             broadcasts.push(update.prefix.to_string());
         }
     }

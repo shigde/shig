@@ -74,23 +74,15 @@ async fn record_after_initialization(
     fs::create_dir(&root).await.unwrap();
     let result = async {
         let origin = moq_tokio::origin::spawn();
-        let mut broadcast = origin
-            .publish("resolution-test", Default::default())
-            .unwrap();
-        let mut timeline = moq_mux::timeline::Config::default();
-        if changes {
-            timeline.duration_min = Duration::from_secs(4);
-        }
-        let mut catalog = moq_mux::catalog::Producer::<()>::new(
-            &mut broadcast,
-            moq_mux::catalog::Config::default().with_timeline(timeline),
-        )
-        .unwrap();
+        let route = origin.route("resolution-test", Default::default()).unwrap();
+        let mut broadcast = route.broadcast().clone();
+        let mut catalog =
+            moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
         let reservation = catalog.reserve();
         let mut track = moq_mux::import::Track::video(
             broadcast.reserve_track("video").unwrap(),
             catalog.reserve(),
-            moq_mux::import::VideoInit::new(moq_mux::import::VideoFormat::Avc3, Bytes::new()),
+            moq_mux::import::VideoInit::new(moq_mux::import::VideoFormat::H264, Bytes::new()),
         )
         .unwrap();
         let opus_head = moq_mux::codec::opus::Config::new(48_000, 2)
@@ -121,39 +113,30 @@ async fn record_after_initialization(
             push(&mut track, &initial, second);
             audio_second(&mut audio, second);
         }
-        let source = moq_mux::Source::new(origin.consume(), "resolution-test");
-        let mut marker_timeline = if discontinuities.is_empty() {
-            None
-        } else {
-            use moq_mux::catalog::Stream;
-            let mut catalogs = source.catalog::<()>(Default::default()).await?;
-            let snapshot = catalogs.next().await?.unwrap();
-            let video_name = snapshot.video.renditions.keys().next().unwrap().clone();
-            Some((
-                moq_mux::timeline::Consumer::<()>::subscribe(
-                    &source.broadcast().await?,
-                    snapshot.archive.as_ref().unwrap(),
-                )
-                .await?,
-                video_name,
-            ))
-        };
+        let source = moq_mux::Source::new(
+            origin.consume(),
+            origin
+                .consume()
+                .request("resolution-test", None)
+                .await
+                .unwrap(),
+        );
         let writer = HlsWriter::open(source, root.join("recording"))
             .await
             .context("Open test HLS recording")?;
         // Force HLS to resolve and cache the old SPS/PPS before HD frames arrive.
         let mut renditions = writer.broadcaster.renditions();
         let rendition = loop {
-            if let Some(Event::Added(rendition)) = renditions.next().await {
+            if let Some(Event::Added(rendition)) = renditions.next().await? {
                 if matches!(rendition.kind, Kind::Video) {
                     break rendition;
                 }
             }
         };
         let before = rendition
+            .segments()
             .init()
-            .await
-            .context("Read test HLS initialization")?
+            .await?
             .expect("initialized HLS video");
         anyhow::ensure!(
             init_dimensions(&before) == initial_size,
@@ -186,11 +169,20 @@ async fn record_after_initialization(
         if stop_live {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let mut files = fs::read_dir(root.join("recording/track-0")).await.unwrap();
+                    let mut folders = fs::read_dir(root.join("recording")).await.unwrap();
                     let mut inits = 0;
-                    while let Some(file) = files.next_entry().await.unwrap() {
-                        if file.file_name().to_string_lossy().starts_with("init.") {
-                            inits += 1;
+                    while let Some(folder) = folders.next_entry().await.unwrap() {
+                        if !folder.file_type().await.unwrap().is_dir() {
+                            continue;
+                        }
+                        let mut files = fs::read_dir(folder.path()).await.unwrap();
+                        while let Some(file) = files.next_entry().await.unwrap() {
+                            if file.file_name().to_string_lossy().starts_with("init.") {
+                                let init = fs::read(file.path()).await.unwrap();
+                                if init.windows(4).any(|w| w == b"avcC") {
+                                    inits += 1;
+                                }
+                            }
                         }
                     }
                     if inits >= 3 {
@@ -203,25 +195,10 @@ async fn record_after_initialization(
             .unwrap();
             stop.cancel();
         } else {
-            track.finish().unwrap();
-            audio.finish().unwrap();
+            let _video_finished = track.finish().unwrap();
+            let _audio_finished = audio.finish().unwrap();
             catalog.finish().unwrap();
             broadcast.close();
-        }
-        if let Some((timeline, video_name)) = marker_timeline.as_mut() {
-            let mut non_keyframe_range = false;
-            while let Some(event) = timeline.next().await? {
-                if let moq_mux::timeline::Event::Push { entry, .. } = event {
-                    non_keyframe_range |= entry
-                        .tracks
-                        .get(video_name.as_str())
-                        .is_some_and(|ranges| ranges.iter().any(|range| !range.keyframe));
-                }
-            }
-            assert!(
-                non_keyframe_range,
-                "fixture did not exercise the rejected timeline flag"
-            );
         }
         tokio::time::timeout(Duration::from_secs(5), task)
             .await??
@@ -236,7 +213,11 @@ async fn record_after_initialization(
         let playlist = fs::read_to_string(root.join("recording/track-0/media.m3u8")).await?;
         let mut sizes = Vec::new();
         let mut init = Vec::new();
+        let mut gap = false;
         for line in playlist.lines() {
+            if line == "#EXT-X-GAP" {
+                gap = true;
+            }
             if let Some(name) = line
                 .strip_prefix("#EXT-X-MAP:URI=\"")
                 .and_then(|line| line.strip_suffix('"'))
@@ -244,6 +225,9 @@ async fn record_after_initialization(
                 init = fs::read(root.join("recording/track-0").join(name)).await?;
                 sizes.push(init_dimensions(&init));
             } else if line.ends_with(".m4s") {
+                if std::mem::take(&mut gap) {
+                    continue;
+                }
                 let media = fs::read(root.join("recording/track-0").join(line)).await?;
                 decode_segment(&init, &media, init_dimensions(&init));
             }
@@ -265,12 +249,6 @@ async fn record_after_initialization(
                 "the control marker and both resolution changes must be preserved"
             );
         }
-        if changes {
-            assert!(
-                playlist.contains("#EXTINF:2.00000,"),
-                "configuration change did not split the four-second source span"
-            );
-        }
         let audio_playlist = fs::read_to_string(root.join("recording/track-1/media.m3u8")).await?;
         assert_eq!(
             playlist.matches("#EXT-X-DISCONTINUITY\n").count(),
@@ -288,18 +266,44 @@ async fn record_after_initialization(
         );
         assert!(master.contains("track-0/media.m3u8"));
         assert!(master.contains("RESOLUTION=1280x720"));
-        use moq_mux::container::fmp4::Wire;
-        let video_scale = Wire::from_init(&init)?.trak().mdia.mdhd.timescale;
+        let video_scale = init_timescale(&init);
         let audio_init_name = audio_playlist
             .lines()
             .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\"")?.strip_suffix('"'))
             .unwrap();
         let audio_init = fs::read(root.join("recording/track-1").join(audio_init_name)).await?;
-        let audio_scale = Wire::from_init(&audio_init)?.trak().mdia.mdhd.timescale;
+        let audio_scale = init_timescale(&audio_init);
         let mut previous = None;
-        for uri in playlist.lines().filter(|line| line.ends_with(".m4s")) {
+        let gap_uris: BTreeSet<_> = {
+            let mut gap = false;
+            playlist
+                .lines()
+                .filter_map(|line| {
+                    if line == "#EXT-X-GAP" {
+                        gap = true;
+                    }
+                    if line.ends_with(".m4s") && std::mem::take(&mut gap) {
+                        Some(line)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let audio_uris: Vec<_> = audio_playlist
+            .lines()
+            .filter(|line| line.ends_with(".m4s"))
+            .collect();
+        for (uri, audio_uri) in playlist
+            .lines()
+            .filter(|line| line.ends_with(".m4s"))
+            .zip(audio_uris)
+        {
+            if gap_uris.contains(uri) {
+                continue;
+            }
             let video = fs::read(root.join("recording/track-0").join(uri)).await?;
-            let audio = fs::read(root.join("recording/track-1").join(uri)).await?;
+            let audio = fs::read(root.join("recording/track-1").join(audio_uri)).await?;
             let video_start = fragment_start(&video, video_scale);
             let audio_start = fragment_start(&audio, audio_scale);
             assert!(
@@ -315,7 +319,11 @@ async fn record_after_initialization(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    fs::remove_dir_all(&root).await.unwrap();
+    if result.is_ok() {
+        fs::remove_dir_all(&root).await.unwrap();
+    } else {
+        eprintln!("HLS fixture retained at {}", root.display());
+    }
     result
 }
 
@@ -403,7 +411,7 @@ fn decode_segment(init: &[u8], media: &[u8], expected: (u32, u32)) {
 }
 
 fn fragment_start(media: &[u8], timescale: u32) -> Duration {
-    use moq_mux::container::fmp4::mp4_atom::{Any, DecodeMaybe};
+    use mp4_atom::{Any, DecodeMaybe};
     let mut cursor = std::io::Cursor::new(media);
     while let Some(atom) = Any::decode_maybe(&mut cursor).unwrap() {
         if let Any::Moof(moof) = atom {
@@ -412,4 +420,15 @@ fn fragment_start(media: &[u8], timescale: u32) -> Duration {
         }
     }
     panic!("segment has no MP4 decode timestamp");
+}
+
+fn init_timescale(init: &[u8]) -> u32 {
+    use mp4_atom::{Any, DecodeMaybe};
+    let mut cursor = std::io::Cursor::new(init);
+    while let Some(atom) = Any::decode_maybe(&mut cursor).unwrap() {
+        if let Any::Moov(moov) = atom {
+            return moov.trak[0].mdia.mdhd.timescale;
+        }
+    }
+    panic!("initialization has no media timescale");
 }

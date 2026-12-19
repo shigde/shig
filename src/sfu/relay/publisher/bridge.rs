@@ -105,11 +105,18 @@ impl Ingest {
             .filter(|_| !packet.payload.is_empty())
         {
             let trace = self.clock_diagnostics.wants_report(video, report);
-            let before = trace.then(|| self.clock.sender_time(expected, time)).flatten().map(|time| time.micros);
+            let before = trace
+                .then(|| self.clock.sender_time(expected, time))
+                .flatten()
+                .map(|time| time.micros);
             let accepted = self.clock.observe(report, time);
             if trace {
-                let after = self.clock.sender_time(expected, time).map(|time| time.micros);
-                self.clock_diagnostics.sender_report(video, report, time, accepted, before, after);
+                let after = self
+                    .clock
+                    .sender_time(expected, time)
+                    .map(|time| time.micros);
+                self.clock_diagnostics
+                    .sender_report(video, report, time, accepted, before, after);
             }
         }
         let meta = RtpMeta {
@@ -168,7 +175,9 @@ impl Ingest {
                 let Some(frame) = frame else {
                     // Expiration can discard one incomplete range without producing a frame.
                     // Recalculate the successor's own recovery state immediately.
-                    if video && expired { continue; }
+                    if video && expired {
+                        continue;
+                    }
                     break;
                 };
                 let frame = match frame {
@@ -239,7 +248,8 @@ impl Ingest {
             .clock
             .map(ssrc, arrival, frame.time, !video || keyframe)
             .context("MediaBridge could not map frame time")?;
-        self.clock_diagnostics.frame(video, frame.time, arrival, mapped, Instant::now());
+        self.clock_diagnostics
+            .frame(video, frame.time, arrival, mapped, Instant::now());
         // A sender-clock correction must not wait for the periodic keyframe timer.
         // Keep retrying while deferred; the publisher's existing shared PLI gate
         // limits requests, including when another request source got there first.
@@ -347,11 +357,14 @@ impl HangPublisher {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let mut broadcast = self.origin.publish(&self.name, Default::default())?;
+        let route = self.origin.route(self.name.as_str(), Default::default())?;
+        let mut broadcast = route.broadcast().clone();
         let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
         let reservation = catalog.reserve();
         let mut video = Track::video(
-            broadcast.reserve_track("video")?,
+            broadcast
+                .reserve_track("video")
+                .ok_or_else(|| anyhow::anyhow!("Video track is already reserved"))?,
             catalog.reserve(),
             VideoInit::new(self.video_codec.format(), Bytes::new()),
         )?;
@@ -359,7 +372,9 @@ impl HangPublisher {
             moq_mux::codec::opus::Config::new(48_000, self.audio.capability.channels as u32)
                 .encode()?;
         let mut audio = Track::audio(
-            broadcast.reserve_track("audio")?,
+            broadcast
+                .reserve_track("audio")
+                .ok_or_else(|| anyhow::anyhow!("Audio track is already reserved"))?,
             catalog.reserve(),
             AudioInit::new(AudioFormat::Opus, opus_head),
         )?;
@@ -432,8 +447,8 @@ impl HangPublisher {
         let video_finished = video.finish().context("finish relay video track");
         let audio_finished = audio.finish().context("finish relay audio track");
         result?;
-        video_finished?;
-        audio_finished?;
+        let _video_finished = video_finished?;
+        let _audio_finished = audio_finished?;
         Ok(())
     }
 }
