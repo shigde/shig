@@ -17,6 +17,7 @@ pub mod schema_views;
 pub mod stream_friends;
 pub mod stream_likes;
 pub mod stream_meta_data;
+pub mod stream_playback_settings;
 pub mod stream_participants;
 pub mod stream_previews;
 pub mod stream_thumbnails;

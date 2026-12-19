@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Stream {
+    #[serde(default = "default_playback_delay")]
+    pub playback_delay: String,
     pub uuid: String,
     pub title: String,
     pub thumbnail: String,
@@ -63,11 +65,14 @@ impl Stream {
 
         let channel = find_channel_by_id(&mut conn, stream_dao.stream.channel_id)?;
         let user = find_user_by_id(&mut conn, stream_dao.stream.user_id)?;
-        Ok(Self::from_dao(
+        let playback_delay = crate::db::stream_playback_settings::get(&mut conn, &stream_uuid)?;
+        let mut result = Self::from_dao(
             stream_dao,
             user.user_uuid.as_str(),
             channel.uuid.as_str(),
-        ))
+        );
+        result.playback_delay = playback_delay;
+        Ok(result)
     }
 
     pub(crate) fn delete(
@@ -104,6 +109,7 @@ impl Stream {
         };
         let meta_data = StreamMetaData::from_dao(dao.meta_data);
         Stream {
+            playback_delay: default_playback_delay(),
             uuid: dao.stream.uuid,
             title: dao.stream.title,
             thumbnail: thumbnail_url,
@@ -127,3 +133,5 @@ impl Stream {
         }
     }
 }
+
+fn default_playback_delay() -> String { "auto".into() }

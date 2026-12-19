@@ -133,6 +133,7 @@ pub fn config_services(cfg: &mut web::ServiceConfig) {
                     .wrap(Authentication::new(RequireScope::Account))
                     .service(media::status).service(media::start).service(media::stop).service(media::publication)
                     .service(get_stream)
+                    .service(user::stream::set_playback_settings)
                     .service(create_stream)
                     .service(update_stream)
                     .service(delete_stream)

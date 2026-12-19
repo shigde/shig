@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamPreview {
+    pub playback_delay: String,
     pub uuid: String,
     pub title: String,
     pub thumbnail: String,
@@ -43,8 +44,10 @@ impl StreamPreview {
         authenticated: bool,
     ) -> Result<StreamPreview, ApiError> {
         let mut conn = pool.get()?;
-        let stream = find_stream_preview_by_uuid(&mut conn, stream_uuid, authenticated)?;
-        Ok(Self::from_dao(stream))
+        let stream = find_stream_preview_by_uuid(&mut conn, stream_uuid.clone(), authenticated)?;
+        let mut result = Self::from_dao(stream);
+        result.playback_delay = crate::db::stream_playback_settings::get(&mut conn, &stream_uuid)?;
+        Ok(result)
     }
 
     pub(crate) fn fetch_all(
@@ -53,7 +56,13 @@ impl StreamPreview {
     ) -> Result<Vec<StreamPreview>, ApiError> {
         let mut conn = pool.get()?;
         let streams = find_all_stream_previews(&mut conn, authenticated)?;
-        let return_list = streams.into_iter().map(|x| Self::from_dao(x)).collect();
+        let uuids: Vec<String> = streams.iter().map(|stream| stream.uuid.clone()).collect();
+        let delays = crate::db::stream_playback_settings::get_many(&mut conn, &uuids)?;
+        let return_list = streams.into_iter().map(|stream| {
+            let mut result = Self::from_dao(stream);
+            if let Some(delay) = delays.get(&result.uuid) { result.playback_delay = delay.clone(); }
+            result
+        }).collect();
         Ok(return_list)
     }
 
@@ -64,12 +73,19 @@ impl StreamPreview {
     ) -> Result<Vec<StreamPreview>, ApiError> {
         let mut conn = pool.get()?;
         let streams = find_all_stream_previews_by_channel(&mut conn, channel_uuid, authenticated)?;
-        let return_list = streams.into_iter().map(|x| Self::from_dao(x)).collect();
+        let uuids: Vec<String> = streams.iter().map(|stream| stream.uuid.clone()).collect();
+        let delays = crate::db::stream_playback_settings::get_many(&mut conn, &uuids)?;
+        let return_list = streams.into_iter().map(|stream| {
+            let mut result = Self::from_dao(stream);
+            if let Some(delay) = delays.get(&result.uuid) { result.playback_delay = delay.clone(); }
+            result
+        }).collect();
         Ok(return_list)
     }
 
     fn from_dao(dao: StreamPreviewDAO) -> Self {
         StreamPreview {
+            playback_delay: "auto".into(),
             uuid: dao.uuid.to_string(),
             title: dao.title.to_string(),
             thumbnail: dao.thumbnail.unwrap_or("".to_string()),
