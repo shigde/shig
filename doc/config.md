@@ -250,7 +250,7 @@ Relay auth:
 # Leave empty: Shig authorizes streams from the database and account login.
 ```
 
-The relay uses `moq-relay 0.17.x` configuration. When migrating an older configuration, rename `[relay.server]` to `[relay.listen]` and its `listen` field to `bind`. Rename `[relay.client]` to `[relay.connect]`.
+The relay uses `moq-relay 0.22.x` configuration. When migrating an older configuration, rename `[relay.server]` to `[relay.listen]` and its `listen` field to `bind`. Rename `[relay.client]` to `[relay.connect]`. Leave `[relay.auth]` empty for Shig. MoQ 0.22 rejects wildcard grants such as `live/**` during configuration parsing, before Shig can replace the legacy policy; remove old `public_subscribe` and `public_publish` entries.
 
 Shig installs its own embedded admissions handler. `streams.is_public = true` allows anonymous viewing and preview access; `false` requires a valid login for an active account, not a stream invitation. Publishing, moderation, lobby participation, and editing retain their existing role checks. HTTP preview routes recognize optional Bearer authentication. Anonymous lists omit account-only streams and direct anonymous preview requests return 404.
 
