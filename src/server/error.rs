@@ -1,5 +1,4 @@
 use crate::db::error::DbError;
-use crate::federation::error::FederationError;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io::Error as IoError;
@@ -60,12 +59,6 @@ impl From<Box<dyn StdError + Send + Sync>> for ServerError {
 
 impl From<openssl::error::ErrorStack> for ServerError {
     fn from(e: openssl::error::ErrorStack) -> Self {
-        ServerError::new(e.to_string())
-    }
-}
-
-impl From<FederationError> for ServerError {
-    fn from(e: FederationError) -> Self {
         ServerError::new(e.to_string())
     }
 }

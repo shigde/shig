@@ -4,6 +4,11 @@ use diesel::dsl::{exists, select};
 use diesel::{QueryDsl, RunQueryDsl, SelectableHelper, PgConnection};
 use diesel::prelude::*;
 
+pub fn find_actor_by_id(conn: &mut PgConnection, id: i32) -> DbResult<Actor> {
+    use crate::db::schema::actors;
+    Ok(actors::table.find(id).select(Actor::as_select()).get_result(conn)?)
+}
+
 pub fn find_actor_by_actor_iri(conn: &mut PgConnection, iri: &str) -> DbResult<Actor> {
     use crate::db::schema::actors;
     let actor = actors::table

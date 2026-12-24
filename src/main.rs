@@ -167,7 +167,9 @@ fn main() {
         // HTTP/WS-Server
         log::info!("starting actix web server on");
         let web_server =
-            match server::start(server_cfg.clone(), sfu_addr, pool.clone(), relay_state, ephemeral_state) {
+            match server::start(
+                server_cfg.clone(), sfu_addr, pool.clone(), relay_state, ephemeral_state,
+            ).await {
                 Ok(s) => s,
                 Err(e) => {
                     log::error!("Failed to start server: {}", e);

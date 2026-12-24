@@ -30,6 +30,7 @@ use crate::models::auth::scopes::RequireScope;
 use actix_web::web;
 
 pub fn config_services(cfg: &mut web::ServiceConfig) {
+    federation::discovery::configure(cfg);
     cfg.service(
         web::scope("/static/recordings")
             .wrap(Authentication::any_of(&[RequireScope::Public, RequireScope::Account]))

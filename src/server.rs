@@ -70,7 +70,7 @@ impl ServerConfig {
     }
 }
 
-pub fn start(
+pub async fn start(
     cfg: ConfigFile,
     sfu_addr: Addr<Sfu>,
     pool: Pool<ConnectionManager<PgConnection>>,
@@ -85,6 +85,17 @@ pub fn start(
     ensure_static_dir(&format!("{htdocs}/thumbnail"))?;
     ensure_static_dir(relay_state.media.storage_directory())?;
 
+    let federation_identity = if cfg.federation.enable {
+        Some(
+            crate::federation::identity::LocalInstance::load(&pool)?
+            .into_federation_config()
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+
     let svs = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(pool.clone()))
@@ -92,6 +103,7 @@ pub fn start(
             .app_data(web::Data::new(relay_state.clone()))
             .app_data(web::Data::new(ephemeral_state.clone()))
             .app_data(web::Data::new(cfg.federation.clone()))
+            .app_data(web::Data::new(federation_identity.clone()))
             .app_data(web::Data::new(cfg.jwt.clone()))
             .app_data(web::Data::new(cfg.mail.clone()))
             .app_data(web::Data::new(cfg.files.clone()))

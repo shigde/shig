@@ -29,6 +29,9 @@ actix-files = { version = "^0.6.6" }
 actix-rt = "2.11.0"
 actix-service = { version = "^2.0.2" }
 async-trait = "0.1"
+activitypub_federation = { version = "0.6", default-features = false, features = ["actix-web"] }
+activitystreams-kinds = "0.3"
+url = { version = "2.5", features = ["serde"] }
 arc-swap = "1.9.2"
 jsonwebtoken = "^9.3.0"
 lettre = { version = "0.11.11", features = ["tokio1", "tokio1-native-tls"] }

@@ -1,22 +1,8 @@
 use crate::db::actors::read::find_actor_by_actor_iri;
 use crate::db::error::DbResult;
 use crate::db::instances::Instance;
-use crate::util::iri::build_actor_iri;
 use diesel::{select, BelongingToDsl, EqAll, PgConnection, QueryDsl, RunQueryDsl, SelectableHelper};
 use diesel::dsl::exists;
-
-#[allow(dead_code)]
-pub fn find_instance_by_domain(
-    conn: &mut PgConnection,
-    name: &str,
-    domain: &str,
-    tls: bool,
-) -> DbResult<Instance> {
-    let actor_iri = build_actor_iri(name, domain, tls);
-    let inst = find_instance_by_actor_iri(conn, actor_iri.as_str())?;
-
-    Ok(inst)
-}
 
 pub fn find_instance_by_actor_iri(conn: &mut PgConnection, iri: &str) -> DbResult<Instance> {
     let actor = find_actor_by_actor_iri(conn, iri)?;
