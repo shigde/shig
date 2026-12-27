@@ -1,6 +1,7 @@
 pub mod active_users;
 pub mod actor_images;
 pub mod actors;
+pub mod federation;
 pub mod channel_friends;
 pub mod channels;
 pub mod device_grants;

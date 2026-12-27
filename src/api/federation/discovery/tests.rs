@@ -1,16 +1,17 @@
 use super::*;
 use crate::{
     db::{actors::Actor, instances::Instance},
+    models::federation::{context::unused_test_pool, actors::LocalActor},
     util::iri::IriSet,
 };
 use activitypub_federation::traits::Actor as _;
 use actix_web::{http::StatusCode, test, App};
 use serde_json::Value;
 
-fn identity() -> LocalInstance {
+fn identity() -> LocalActor {
     let now = chrono::Utc::now().naive_utc();
     let iris = IriSet::new("shig", "example.org", true);
-    LocalInstance::from_records(
+    LocalActor::from_records(
         Instance {
             id: 1,
             actor_id: 7,
@@ -45,16 +46,20 @@ fn identity() -> LocalInstance {
 #[actix_web::test]
 async fn library_object_adapter_reads_only_the_existing_local_identity() {
     let instance = identity();
-    let state = instance.clone().into_federation_config().await.unwrap();
+    let state = instance
+        .clone()
+        .into_federation_config(unused_test_pool())
+        .await
+        .unwrap();
     let data = state.to_request_data();
-    let loaded = LocalInstance::read_from_id(instance.id.clone(), &data)
+    let loaded = LocalActor::read_from_id(instance.id.clone(), &data)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(loaded.id(), instance.id);
     assert_eq!(loaded.inbox(), instance.inbox);
     assert_eq!(loaded.private_key_pem(), None);
-    assert!(LocalInstance::read_from_id(
+    assert!(LocalActor::read_from_id(
         Url::parse("https://remote.example/actor").unwrap(),
         &data
     )
@@ -63,17 +68,17 @@ async fn library_object_adapter_reads_only_the_existing_local_identity() {
     .is_none());
 
     let document = loaded.clone().into_json(&data).await.unwrap();
-    LocalInstance::verify(&document, &instance.id, &data)
+    LocalActor::verify(&document, &instance.id, &data)
         .await
         .unwrap();
-    assert!(LocalInstance::verify(
+    assert!(LocalActor::verify(
         &document,
         &Url::parse("https://remote.example/").unwrap(),
         &data
     )
     .await
     .is_err());
-    assert!(LocalInstance::from_json(document, &data).await.is_err());
+    assert!(LocalActor::from_json(document, &data).await.is_err());
     assert!(loaded.delete(&data).await.is_err());
 }
 
@@ -82,7 +87,10 @@ async fn publishes_existing_instance_identity_without_secrets_or_login() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
-                identity().into_federation_config().await.unwrap(),
+                identity()
+                    .into_federation_config(unused_test_pool())
+                    .await
+                    .unwrap(),
             )))
             .configure(crate::api::config_services),
     )
@@ -126,7 +134,10 @@ async fn webfinger_resolves_only_the_local_instance_and_uses_canonical_urls() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
-                identity().into_federation_config().await.unwrap(),
+                identity()
+                    .into_federation_config(unused_test_pool())
+                    .await
+                    .unwrap(),
             )))
             .configure(configure),
     )
@@ -184,7 +195,10 @@ async fn webfinger_filters_relations_and_rejects_duplicate_resources() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
-                identity().into_federation_config().await.unwrap(),
+                identity()
+                    .into_federation_config(unused_test_pool())
+                    .await
+                    .unwrap(),
             )))
             .configure(configure),
     )
@@ -212,7 +226,10 @@ async fn nodeinfo_links_to_versioned_metadata_without_invented_user_counts() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
-                identity().into_federation_config().await.unwrap(),
+                identity()
+                    .into_federation_config(unused_test_pool())
+                    .await
+                    .unwrap(),
             )))
             .configure(configure),
     )
@@ -240,13 +257,16 @@ async fn nodeinfo_links_to_versioned_metadata_without_invented_user_counts() {
 }
 
 #[actix_web::test]
-async fn collections_are_empty_and_inbox_does_not_accept_activities_yet() {
+async fn collections_remain_empty_while_inbox_requires_authentication() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
-                identity().into_federation_config().await.unwrap(),
+                identity()
+                    .into_federation_config(unused_test_pool())
+                    .await
+                    .unwrap(),
             )))
-            .configure(configure),
+            .configure(crate::api::config_services),
     )
     .await;
     for kind in ["outbox", "followers", "following"] {
@@ -268,7 +288,7 @@ async fn collections_are_empty_and_inbox_does_not_accept_activities_yet() {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     let response = test::call_service(
         &app,
@@ -284,7 +304,7 @@ async fn collections_are_empty_and_inbox_does_not_accept_activities_yet() {
 async fn disabled_federation_hides_all_discovery_endpoints() {
     let app = test::init_service(
         App::new()
-            .app_data(web::Data::new(None::<FederationConfig<LocalInstance>>))
+            .app_data(web::Data::new(None::<FederationConfig<FederationContext>>))
             .configure(configure),
     )
     .await;

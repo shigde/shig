@@ -1,4 +1,5 @@
 pub mod create;
+pub mod upsert;
 pub mod read;
 pub mod delete;
 
@@ -27,12 +28,28 @@ pub struct Actor {
     pub updated_at: NaiveDateTime,
 }
 
-#[allow(dead_code)]
 pub enum ActorType {
     Person,
     Group,
     Application,
     Service,
+    Organization,
+}
+
+impl TryFrom<&crate::models::federation::actors::ActorKind> for ActorType {
+    type Error = &'static str;
+
+    fn try_from(kind: &crate::models::federation::actors::ActorKind) -> Result<Self, Self::Error> {
+        use crate::models::federation::actors::ActorKind;
+        Ok(match kind {
+            ActorKind::Application(_) => Self::Application,
+            ActorKind::Group(_) => Self::Group,
+            ActorKind::Organization(_) => Self::Organization,
+            ActorKind::Person(_) => Self::Person,
+            ActorKind::Service(_) => Self::Service,
+            ActorKind::Unknown(_) => return Err("Unsupported remote actor type"),
+        })
+    }
 }
 
 impl ActorType {
@@ -42,7 +59,26 @@ impl ActorType {
             Self::Group => "Group",
             Self::Application => "Application",
             Self::Service => "Service",
+            Self::Organization => "Organization",
         }
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActorType;
+    use crate::models::federation::actors::ActorKind;
+
+    #[test]
+    fn protocol_actor_types_keep_their_wire_and_database_values() {
+        for value in ["Application", "Group", "Organization", "Person", "Service"] {
+            let json = serde_json::Value::String(value.into());
+            let kind: ActorKind = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&kind).unwrap(), json);
+            assert_eq!(ActorType::try_from(&kind).unwrap().val(), value);
+        }
+        let unknown: ActorKind = serde_json::from_value(serde_json::json!("CustomActor")).unwrap();
+        assert!(ActorType::try_from(&unknown).is_err());
     }
 }

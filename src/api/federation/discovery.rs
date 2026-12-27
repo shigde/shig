@@ -1,4 +1,4 @@
-use crate::{federation::identity::LocalInstance, models::error::ApiError};
+use crate::models::{federation::context::FederationContext, error::ApiError};
 use activitypub_federation::{
     config::FederationConfig,
     fetch::webfinger::{build_webfinger_response, extract_webfinger_name, WEBFINGER_CONTENT_TYPE},
@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::json;
 use url::Url;
 
-type Identity = web::Data<Option<FederationConfig<LocalInstance>>>;
+type Identity = web::Data<Option<FederationConfig<FederationContext>>>;
 
-fn local(identity: &Identity) -> Result<&FederationConfig<LocalInstance>, ApiError> {
+fn local(identity: &Identity) -> Result<&FederationConfig<FederationContext>, ApiError> {
     identity.get_ref().as_ref().ok_or_else(not_found)
 }
 
@@ -27,9 +27,9 @@ fn not_found() -> ApiError {
 fn actor_for<'a>(
     identity: &'a Identity,
     name: &str,
-) -> Result<&'a FederationConfig<LocalInstance>, ApiError> {
+) -> Result<&'a FederationConfig<FederationContext>, ApiError> {
     let instance = local(identity)?;
-    if name != instance.preferred_username {
+    if name != instance.local.preferred_username {
         return Err(not_found());
     }
     Ok(instance)
@@ -41,6 +41,7 @@ async fn actor(identity: Identity, name: web::Path<String>) -> Result<HttpRespon
     let data = instance.to_request_data();
     let actor = data
         .app_data()
+        .local
         .clone()
         .into_json(&data)
         .await
@@ -72,16 +73,17 @@ async fn webfinger(identity: Identity, request: HttpRequest) -> Result<HttpRespo
         });
     }
     let resource = &resources[0].1;
-    if resource != instance.id.as_str() {
+    if resource != instance.local.id.as_str() {
         let name = extract_webfinger_name(resource, &instance.to_request_data())
             .map_err(|_| not_found())?;
-        if name != instance.preferred_username {
+        if name != instance.local.preferred_username {
             return Err(not_found());
         }
     }
     let relations: Vec<_> = query.iter().filter(|(key, _)| key == "rel").collect();
-    let mut response = build_webfinger_response(instance.account(), instance.id.clone());
-    response.aliases = vec![instance.id.clone()];
+    let mut response =
+        build_webfinger_response(instance.local.account(), instance.local.id.clone());
+    response.aliases = vec![instance.local.id.clone()];
     // This URL serves JSON only, so do not advertise the helper's HTML profile link.
     response.links.retain(|link| {
         link.rel.as_deref() == Some("self")
@@ -105,7 +107,7 @@ async fn nodeinfo_links(identity: Identity) -> Result<HttpResponse, ApiError> {
     let instance = local(&identity)?;
     Ok(HttpResponse::Ok().json(json!({"links": [{
         "rel": "http://nodeinfo.diaspora.software/ns/schema/2.0",
-        "href": format!("{}/nodeinfo/2.0", instance.base_url)
+        "href": format!("{}/nodeinfo/2.0", instance.local.base_url)
     }]})))
 }
 
@@ -119,7 +121,7 @@ async fn nodeinfo(identity: Identity) -> Result<HttpResponse, ApiError> {
         "services": {"inbound": [], "outbound": []},
         "openRegistrations": true,
         "usage": {"users": {}},
-        "metadata": {"nodeName": instance.preferred_username, "federationStage": "discovery"}
+        "metadata": {"nodeName": instance.local.preferred_username, "federationStage": "follow-requests"}
     })))
 }
 
@@ -140,7 +142,7 @@ struct EmptyCollection {
     ordered_items: Vec<serde_json::Value>,
 }
 
-// There are no activities or instance follow relationships until the next stage.
+// Pending requests are not accepted follower relationships or outgoing activities.
 #[get("/federation/accounts/{name}/{collection:outbox|followers|following}")]
 async fn collection(
     identity: Identity,
@@ -149,9 +151,9 @@ async fn collection(
     let (name, kind) = path.into_inner();
     let instance = actor_for(&identity, &name)?;
     let id = match kind.as_str() {
-        "outbox" => &instance.outbox,
-        "followers" => &instance.followers,
-        _ => &instance.following,
+        "outbox" => &instance.local.outbox,
+        "followers" => &instance.local.followers,
+        _ => &instance.local.following,
     };
     Ok(HttpResponse::Ok()
         .content_type(FEDERATION_CONTENT_TYPE)

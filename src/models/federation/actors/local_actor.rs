@@ -5,6 +5,7 @@ use crate::db::{
     instances::{read::find_home_instance, Instance},
     DbPool,
 };
+use crate::models::federation::context::FederationContext;
 use activitypub_federation::{
     config::{Data, FederationConfig},
     protocol::verification::{verify_domains_match, verify_urls_match},
@@ -16,7 +17,8 @@ use url::Url;
 /// Read-only public adapter over the existing home instance and its actor record.
 /// Private keys and the legacy instance token are not retained here.
 #[derive(Clone, Debug)]
-pub struct LocalInstance {
+pub struct LocalActor {
+    pub(crate) actor_id: i32,
     pub domain: String,
     pub base_url: String,
     pub id: Url,
@@ -49,12 +51,15 @@ fn parse_url(value: &str, field: &str) -> DbResult<Url> {
     })
 }
 
-impl LocalInstance {
-    /// Configure only the loaded public identity; no signing actor or delivery handlers.
-    pub async fn into_federation_config(self) -> anyhow::Result<FederationConfig<Self>> {
+impl LocalActor {
+    /// Configure the saved public identity and database pool without enabling outgoing signing.
+    pub async fn into_federation_config(
+        self,
+        pool: DbPool,
+    ) -> anyhow::Result<FederationConfig<FederationContext>> {
         Ok(FederationConfig::builder()
             .domain(self.domain.clone())
-            .app_data(self)
+            .app_data(FederationContext { local: self, pool })
             .build()
             .await?)
     }
@@ -74,6 +79,7 @@ impl LocalInstance {
             ));
         }
         Ok(Self {
+            actor_id: actor.id,
             base_url: instance.get_base_url(),
             domain: instance.domain,
             id: parse_url(&actor.actor_iri, "ID")?,
@@ -96,8 +102,8 @@ impl LocalInstance {
 }
 
 #[async_trait::async_trait]
-impl Object for LocalInstance {
-    type DataType = LocalInstance;
+impl Object for LocalActor {
+    type DataType = FederationContext;
     type Kind = InstanceActor;
     type Error = anyhow::Error;
 
@@ -105,7 +111,7 @@ impl Object for LocalInstance {
         id: Url,
         data: &Data<Self::DataType>,
     ) -> Result<Option<Self>, Self::Error> {
-        Ok((id == data.id).then(|| (**data).clone()))
+        Ok((id == data.local.id).then(|| data.local.clone()))
     }
 
     async fn into_json(self, _data: &Data<Self::DataType>) -> Result<Self::Kind, Self::Error> {
@@ -131,7 +137,7 @@ impl Object for LocalInstance {
         data: &Data<Self::DataType>,
     ) -> Result<(), Self::Error> {
         verify_domains_match(json.id.inner(), expected_domain)?;
-        verify_urls_match(json.id.inner(), &data.id)?;
+        verify_urls_match(json.id.inner(), &data.local.id)?;
         verify_urls_match(&json.public_key.owner, json.id.inner())?;
         Ok(())
     }
@@ -148,7 +154,7 @@ impl Object for LocalInstance {
     }
 }
 
-impl Actor for LocalInstance {
+impl Actor for LocalActor {
     fn id(&self) -> Url {
         self.id.clone()
     }

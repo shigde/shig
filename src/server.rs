@@ -87,8 +87,8 @@ pub async fn start(
 
     let federation_identity = if cfg.federation.enable {
         Some(
-            crate::federation::identity::LocalInstance::load(&pool)?
-            .into_federation_config()
+            crate::models::federation::actors::LocalActor::load(&pool)?
+            .into_federation_config(pool.clone())
             .await
             .map_err(|error| io::Error::other(error.to_string()))?,
         )

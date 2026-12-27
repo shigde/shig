@@ -245,3 +245,14 @@ impl From<diesel::result::Error> for ApiError {
         }
     }
 }
+
+impl From<activitypub_federation::error::Error> for ApiError {
+    fn from(error: activitypub_federation::error::Error) -> Self {
+        use activitypub_federation::error::Error;
+        match error {
+            Error::ActivitySignatureInvalid | Error::ActivityBodyDigestInvalid =>
+                Self::Unauthorized { error_message: "Invalid federation signature or digest".into() },
+            _ => Self::BadRequest { error_message: "Invalid federation activity or actor".into() },
+        }
+    }
+}

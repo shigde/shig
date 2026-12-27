@@ -1,5 +1,3 @@
-pub mod identity;
-
 use serde::Deserialize;
 
 #[derive(Deserialize, Clone, Debug)]
