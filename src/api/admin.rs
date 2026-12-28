@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 pub mod metrics;
 pub mod monitoring;
+pub mod federation;
 
 #[get("/streaming-policy")]
 pub async fn get_streaming_policy(session: web::ReqData<Session>, pool: web::Data<DbPool>) -> Result<HttpResponse, ApiError> {

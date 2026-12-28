@@ -3,9 +3,11 @@
 ## Scope
 
 Shig accepts signed Follow requests for its home instance Actor. Valid requests
-are persisted as `pending`. It sends no `Accept`, `Reject`, or other outbound
-activity. The existing public follower collection still represents no accepted
-relationships and remains empty. No admin UI or approval operation is added here.
+are persisted as `pending`. Inbox receipt never automatically sends an `Accept`
+or `Reject`. Administrators can explicitly decide through the
+[admin API](activitypub-follow-administration.md), which queues a signed response.
+Only accepted requests contribute to the public follower collection. Administrators
+manage requests and inspect delivery in the web client's Admin → Federation view.
 
 ## Routes and processing
 
@@ -28,6 +30,8 @@ HTTP 200 and an empty body. This HTTP acknowledgement is not an ActivityPub Acce
 
 `FederationContext` shares the existing database pool and local public identity.
 The local Actor adapter remains read-only and has no signing private key.
+The outgoing worker uses a separate, non-serializable `SigningActor` loaded from
+the existing home Actor key; it does not change the public discovery snapshot.
 
 `RemoteActor` implements the library's `Object` and `Actor` traits. It reads cached
 public metadata from the existing `actors` table. Missing or stale records are
@@ -48,7 +52,7 @@ Migration `2026-12-24-010000_federation_follow_requests` adds
 
 - Unique activity ID.
 - Follower and target foreign keys referencing the existing Actor table.
-- Status fixed to `pending` in this stage.
+- Initial status `pending`.
 - UTC creation timestamp.
 
 A retry or concurrent delivery of the same activity ID is idempotent. Reusing an
@@ -58,6 +62,11 @@ instance-level approval or follower relationship is inferred from them.
 
 Run pending migrations through the normal server startup before receiving
 requests. Reverting the migration drops the pending-request table and its data.
+
+Migration `2026-12-27-010000_federation_follow_request_status` adds the decision
+statuses `accepted` and `rejected`, optional administrator attribution, and a UTC
+decision timestamp. Existing requests stay pending. Decisions and persistent
+responses are described in [Admin Follow requests](activitypub-follow-administration.md).
 
 ## Tests
 

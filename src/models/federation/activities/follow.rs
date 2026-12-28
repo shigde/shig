@@ -1,5 +1,5 @@
 use crate::{
-    db::federation::follow::requests::insert::insert_pending,
+    db::federation::inbox::follow::insert::insert_pending,
     models::federation::{context::FederationContext, actors::RemoteActor},
     models::error::ApiError,
 };
@@ -10,10 +10,10 @@ use activitypub_federation::{
     traits::{ActivityHandler, Object},
 };
 use activitystreams_kinds::activity::FollowType;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Follow {
     pub id: Url,
     pub actor: ObjectId<RemoteActor>,

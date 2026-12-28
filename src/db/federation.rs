@@ -1,1 +1,2 @@
-pub mod follow;
+pub mod inbox;
+pub mod outbox;

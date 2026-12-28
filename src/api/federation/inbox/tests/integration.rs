@@ -15,6 +15,8 @@ use diesel::{
 };
 use url::Url;
 
+mod decisions;
+
 struct Signer {
     id: Url,
     keys: KeyPair,
@@ -303,4 +305,129 @@ async fn signed_follows_are_pending_deduplicated_and_never_automatically_accepte
         .unwrap()
         .private_key
         .is_none());
+    drop(conn);
+    assert_pending_admin_listing(&pool, &local, remote.database_id()).await;
+    decisions::run(&pool, &local, remote.database_id()).await;
+}
+
+async fn assert_pending_admin_listing(pool: &db::DbPool, local: &LocalActor, remote_id: i32) {
+    use crate::{api::admin::federation::follow::requests::list, models::auth::session::Session};
+    use actix_web::HttpMessage;
+    use diesel::connection::SimpleConnection;
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .service(web::scope("/api/admin").service(list)),
+    )
+    .await;
+    let request = |offset: i64| {
+        let request = test::TestRequest::get()
+            .uri(&format!(
+                "/api/admin/federation/follow-requests?offset={offset}"
+            ))
+            .to_request();
+        let session: Session = serde_json::from_value(json!({"principal": {
+            "id": 1, "name": "admin", "email": "admin@example.com", "user_uuid": "admin",
+            "user_role_id": 1, "user_actor_id": local.actor_id, "channel_id": 1,
+            "channel_uuid": "channel", "channel_actor_id": 1, "avatar": null
+        }}))
+        .unwrap();
+        request.extensions_mut().insert(session);
+        request
+    };
+    let response = test::call_service(&app, request(0)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers().get("Cache-Control").unwrap(), "no-store");
+    let page: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(page["data"]["total"], 1);
+    assert_eq!(
+        page["data"]["requests"][0]["activity_id"],
+        "https://remote.example/follow/1"
+    );
+    assert_eq!(
+        page["data"]["requests"][0]["follower"]["domain"],
+        "remote.example"
+    );
+    assert_eq!(
+        page["data"]["requests"][0]["target_actor_id"],
+        local.id.as_str()
+    );
+    assert!(page["data"]["requests"][0]["decided_at"].is_null());
+    assert!(page["data"]["requests"][0]["decided_by_user_id"].is_null());
+
+    let down = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations/2026-12-27-010000_federation_follow_request_status/down.sql"
+    ));
+    let up = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations/2026-12-27-010000_federation_follow_request_status/up.sql"
+    ));
+    {
+        let mut conn = pool.get().unwrap();
+        // A pending-only database can roll back and reapply without losing requests.
+        conn.transaction::<_, diesel::result::Error, _>(|conn| conn.batch_execute(down))
+            .unwrap();
+        conn.transaction::<_, diesel::result::Error, _>(|conn| conn.batch_execute(up))
+            .unwrap();
+        assert_eq!(request_count(pool), 1);
+        for invalid in [
+            "UPDATE federation_follow_requests SET status='unexpected'",
+            "UPDATE federation_follow_requests SET status='accepted'",
+            "UPDATE federation_follow_requests SET decided_at=timezone('UTC', now())",
+        ] {
+            assert!(conn
+                .transaction::<_, diesel::result::Error, _>(|conn| conn.batch_execute(invalid))
+                .is_err());
+        }
+        diesel::sql_query(
+            "INSERT INTO federation_follow_requests
+                 (activity_id, follower_actor_id, target_actor_id, status, decided_at)
+             SELECT 'https://remote.example/follow/admin-' || n::text, $1, $2,
+                    CASE n WHEN 1 THEN 'accepted' WHEN 2 THEN 'rejected' ELSE 'pending' END,
+                    CASE WHEN n <= 2 THEN timezone('UTC', now()) ELSE NULL END
+             FROM generate_series(1, 52) AS n",
+        )
+        .bind::<diesel::sql_types::Integer, _>(remote_id)
+        .bind::<diesel::sql_types::Integer, _>(local.actor_id)
+        .execute(&mut conn)
+        .unwrap();
+        // Decisions must prevent a rollback that would discard their state.
+        assert!(conn
+            .transaction::<_, diesel::result::Error, _>(|conn| conn.batch_execute(down))
+            .is_err());
+        assert_eq!(request_count(pool), 53);
+    }
+    let first: serde_json::Value = test::call_and_read_body_json(&app, request(0)).await;
+    let second: serde_json::Value = test::call_and_read_body_json(&app, request(50)).await;
+    let past_end: serde_json::Value = test::call_and_read_body_json(&app, request(1000)).await;
+    assert_eq!(first["data"]["total"], 51);
+    assert_eq!(first["data"]["limit"], 50);
+    assert_eq!(first["data"]["requests"].as_array().unwrap().len(), 50);
+    assert_eq!(second["data"]["offset"], 50);
+    assert_eq!(second["data"]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(past_end["data"]["total"], 51);
+    assert!(past_end["data"]["requests"].as_array().unwrap().is_empty());
+    let entries: Vec<_> = first["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["data"]["requests"].as_array().unwrap().iter())
+        .collect();
+    for entry in &entries {
+        assert_eq!(entry["status"], "pending");
+        assert_eq!(entry["follower"].as_object().unwrap().len(), 4);
+    }
+    let ids: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    // Equal timestamps are deliberately used to exercise the ID tie-breaker.
+    diesel::sql_query("UPDATE federation_follow_requests SET status='rejected', decided_at=timezone('UTC', now()) WHERE status='pending'")
+        .execute(&mut pool.get().unwrap()).unwrap();
+    let empty: serde_json::Value = test::call_and_read_body_json(&app, request(0)).await;
+    assert_eq!(empty["data"]["total"], 0);
+    assert!(empty["data"]["requests"].as_array().unwrap().is_empty());
 }

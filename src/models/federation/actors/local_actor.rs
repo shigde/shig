@@ -120,6 +120,7 @@ impl Object for LocalActor {
             id: self.id.into(),
             kind: ApplicationType::default(),
             preferred_username: self.preferred_username,
+            manually_approves_followers: true,
             inbox: self.inbox,
             outbox: self.outbox,
             followers: self.followers,

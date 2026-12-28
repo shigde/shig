@@ -95,6 +95,11 @@ pub async fn start(
     } else {
         None
     };
+    let federation_delivery = web::Data::new(match &federation_identity {
+        Some(config) => Some(crate::models::federation::outbox::follow::delivery::DeliveryWorker::start(config)
+            .await.map_err(|error| io::Error::other(error.to_string()))?),
+        None => None,
+    });
 
     let svs = HttpServer::new(move || {
         App::new()
@@ -104,6 +109,7 @@ pub async fn start(
             .app_data(web::Data::new(ephemeral_state.clone()))
             .app_data(web::Data::new(cfg.federation.clone()))
             .app_data(web::Data::new(federation_identity.clone()))
+            .app_data(federation_delivery.clone())
             .app_data(web::Data::new(cfg.jwt.clone()))
             .app_data(web::Data::new(cfg.mail.clone()))
             .app_data(web::Data::new(cfg.files.clone()))

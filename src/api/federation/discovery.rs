@@ -1,4 +1,4 @@
-use crate::models::{federation::context::FederationContext, error::ApiError};
+use crate::models::{error::ApiError, federation::context::FederationContext};
 use activitypub_federation::{
     config::FederationConfig,
     fetch::webfinger::{build_webfinger_response, extract_webfinger_name, WEBFINGER_CONTENT_TYPE},
@@ -6,9 +6,9 @@ use activitypub_federation::{
     traits::Object,
     FEDERATION_CONTENT_TYPE,
 };
-use activitystreams_kinds::collection::OrderedCollectionType;
+use activitystreams_kinds::collection::{OrderedCollectionPageType, OrderedCollectionType};
 use actix_web::{get, web, HttpRequest, HttpResponse};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
@@ -121,7 +121,7 @@ async fn nodeinfo(identity: Identity) -> Result<HttpResponse, ApiError> {
         "services": {"inbound": [], "outbound": []},
         "openRegistrations": true,
         "usage": {"users": {}},
-        "metadata": {"nodeName": instance.local.preferred_username, "federationStage": "follow-requests"}
+        "metadata": {"nodeName": instance.local.preferred_username, "federationStage": "follow-approval"}
     })))
 }
 
@@ -142,14 +142,58 @@ struct EmptyCollection {
     ordered_items: Vec<serde_json::Value>,
 }
 
-// Pending requests are not accepted follower relationships or outgoing activities.
+#[derive(Deserialize)]
+struct CollectionQuery {
+    #[serde(default)]
+    offset: i64,
+}
+
+// Following is independent of incoming Follow approval; private responses are not public outbox items.
 #[get("/federation/accounts/{name}/{collection:outbox|followers|following}")]
 async fn collection(
     identity: Identity,
     path: web::Path<(String, String)>,
+    query: web::Query<CollectionQuery>,
 ) -> Result<HttpResponse, ApiError> {
     let (name, kind) = path.into_inner();
     let instance = actor_for(&identity, &name)?;
+    if query.offset < 0 {
+        return Err(ApiError::BadRequest {
+            error_message: "Invalid collection offset".into(),
+        });
+    }
+    if kind == "followers" {
+        let data = instance.to_request_data();
+        let pool = data.pool.clone();
+        let actor_id = data.local.actor_id;
+        let offset = query.offset;
+        let (items, total) = web::block(move || {
+            let mut conn = pool.get()?;
+            crate::db::federation::inbox::follow::read::accepted_followers(
+                &mut conn, actor_id, offset,
+            )
+        })
+        .await
+        .map_err(|_| ApiError::InternalServerError {
+            error_message: "Follower lookup failed".into(),
+        })??;
+        let base = &instance.local.followers;
+        let mut collection = json!({
+            "id": if offset == 0 { base.to_string() } else { format!("{base}?offset={offset}") },
+            "type": if offset == 0 { json!(OrderedCollectionType::default()) } else { json!(OrderedCollectionPageType::default()) },
+            "totalItems": total,
+            "orderedItems": items,
+        });
+        if offset > 0 {
+            collection["partOf"] = json!(base);
+        }
+        if offset.saturating_add(50) < total {
+            collection["next"] = json!(format!("{base}?offset={}", offset + 50));
+        }
+        return Ok(HttpResponse::Ok()
+            .content_type(FEDERATION_CONTENT_TYPE)
+            .json(WithContext::new_default(collection)));
+    }
     let id = match kind.as_str() {
         "outbox" => &instance.local.outbox,
         "followers" => &instance.local.followers,

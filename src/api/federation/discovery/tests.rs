@@ -68,6 +68,7 @@ async fn library_object_adapter_reads_only_the_existing_local_identity() {
     .is_none());
 
     let document = loaded.clone().into_json(&data).await.unwrap();
+    assert!(document.manually_approves_followers);
     LocalActor::verify(&document, &instance.id, &data)
         .await
         .unwrap();
@@ -257,7 +258,7 @@ async fn nodeinfo_links_to_versioned_metadata_without_invented_user_counts() {
 }
 
 #[actix_web::test]
-async fn collections_remain_empty_while_inbox_requires_authentication() {
+async fn private_outbox_and_following_remain_empty_while_inbox_requires_authentication() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(Some(
@@ -269,7 +270,8 @@ async fn collections_remain_empty_while_inbox_requires_authentication() {
             .configure(crate::api::config_services),
     )
     .await;
-    for kind in ["outbox", "followers", "following"] {
+    // The accepted follower collection is backed by PostgreSQL and tested in the signed integration test.
+    for kind in ["outbox", "following"] {
         let uri = format!("/federation/accounts/shig/{kind}");
         let body: Value =
             test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request())

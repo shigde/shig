@@ -7,6 +7,7 @@
 ### Architecture
 - [ActivityPub Instance Discovery](architecture/activitypub.md)
 - [ActivityPub Follow Inbox](architecture/activitypub-inbox.md)
+- [ActivityPub Admin Follow Requests](architecture/activitypub-follow-administration.md)
 - [WebRTC Bridge mit str0m (Entwurf)](architecture/webrtc-bridge.md)
 - [Demand-driven Batch Polling](architecture/polling.md)
 - [MoQ Relay Architecture](architecture/relay.md)

@@ -11,6 +11,7 @@ pub struct InstanceActor {
     #[serde(rename = "type")]
     pub(super) kind: ApplicationType,
     pub preferred_username: String,
+    pub manually_approves_followers: bool,
     pub inbox: Url,
     pub outbox: Url,
     pub followers: Url,
