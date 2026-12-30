@@ -83,7 +83,7 @@ impl StreamPreview {
         Ok(return_list)
     }
 
-    fn from_dao(dao: StreamPreviewDAO) -> Self {
+    pub(crate) fn from_dao(dao: StreamPreviewDAO) -> Self {
         StreamPreview {
             playback_delay: "auto".into(),
             uuid: dao.uuid.to_string(),

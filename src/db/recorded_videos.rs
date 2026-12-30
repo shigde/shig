@@ -13,6 +13,12 @@ const SELECT: &str = "SELECT v.*, 'video'::varchar AS content_type, u.user_uuid 
     (SELECT COUNT(*) FROM recorded_video_likes l WHERE l.recorded_video_id=v.id)::bigint AS like_count
     FROM recorded_videos v JOIN users u ON u.id=v.user_id JOIN channels c ON c.id=v.channel_id";
 
+pub(crate) fn find_many_owned(conn: &mut PgConnection, ids: &[String], owner: i32) -> Result<Vec<RecordedVideo>, ApiError> {
+    Ok(diesel::sql_query(format!("{SELECT} WHERE v.uuid=ANY($1) AND v.user_id=$2 AND u.active=true"))
+        .bind::<diesel::sql_types::Array<Text>, _>(ids)
+        .bind::<Integer, _>(owner).load(conn)?)
+}
+
 pub fn find(conn: &mut PgConnection, uuid: &str) -> Result<RecordedVideo, ApiError> {
     Ok(
         diesel::sql_query(format!("{SELECT} WHERE v.uuid=$1 AND u.active=true"))

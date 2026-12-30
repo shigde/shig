@@ -1,0 +1,1 @@
+DROP INDEX channel_stream_history_order;

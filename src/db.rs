@@ -4,6 +4,7 @@ pub mod actors;
 pub mod federation;
 pub mod channel_friends;
 pub mod channels;
+pub mod channel_content;
 pub mod device_grants;
 pub mod devices;
 pub mod streaming_policy;

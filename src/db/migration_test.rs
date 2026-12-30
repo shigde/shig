@@ -2,6 +2,34 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::result::{DatabaseErrorKind, Error};
 
+#[test]
+#[ignore = "Requires SHIG_MIGRATION_TEST_DATABASE_URL pointing to a dedicated PostgreSQL test database"]
+fn stream_text_limits_preserve_existing_text_and_enforce_new_writes() {
+    let url = std::env::var("SHIG_MIGRATION_TEST_DATABASE_URL").expect("dedicated test database URL required");
+    let mut conn = PgConnection::establish(&url).unwrap();
+    conn.test_transaction::<_, Error, _>(|conn| {
+        conn.batch_execute("CREATE SCHEMA stream_text_limits_test;
+            SET LOCAL search_path TO stream_text_limits_test;
+            CREATE TABLE streams (title VARCHAR NOT NULL, description TEXT, support TEXT);
+            INSERT INTO streams VALUES (repeat('x', 121), repeat('x', 10001), repeat('x', 1001));")?;
+        conn.batch_execute(include_str!("../../migrations/2026-12-30-130000_stream_text_limits/up.sql"))?;
+        let legacy: Count = diesel::sql_query("SELECT count(*) AS count FROM streams WHERE char_length(description) = 10001").get_result(conn)?;
+        assert_eq!(legacy.count, 1);
+        conn.batch_execute("INSERT INTO streams VALUES (repeat('ä', 120), repeat('文', 10000), repeat('🙂', 1000)), ('Optional text', NULL, NULL);")?;
+        for sql in [
+            "INSERT INTO streams VALUES (repeat('x', 121), '', '')",
+            "INSERT INTO streams VALUES ('Title', repeat('x', 10001), '')",
+            "INSERT INTO streams VALUES ('Title', '', repeat('x', 1001))",
+            "UPDATE streams SET support = repeat('x', 1001) WHERE title = 'Optional text'",
+        ] {
+            assert!(matches!(conn.transaction::<_, Error, _>(|conn| conn.batch_execute(sql)), Err(Error::DatabaseError(DatabaseErrorKind::CheckViolation, _))));
+        }
+        conn.batch_execute(include_str!("../../migrations/2026-12-30-130000_stream_text_limits/down.sql"))?;
+        conn.batch_execute("INSERT INTO streams VALUES (repeat('x', 121), '', '')")?;
+        Ok(())
+    });
+}
+
 const ORIGINAL: &str =
     include_str!("../../migrations/2025-08-20-184207_create_stream_friends/up.sql");
 const UP: &str =
@@ -227,6 +255,7 @@ fn newly_provisioned_defaults_are_verified_without_changing_regular_signup() {
         crate::db::fixtures::create_standard_users(conn, cfg.clone()).unwrap();
         let page = crate::db::users::admin::list(conn, "", 0).unwrap();
         assert_eq!(page.total, 2);
+        assert_eq!(page.active_total, 2);
         assert!(page.users.iter().all(|user| user.active && user.verified));
         let admin = page.users.iter().find(|user| user.name.starts_with("admin@")).unwrap();
         let actor = crate::db::users::User::from_uuid(conn, admin.uuid.clone()).unwrap();
@@ -250,6 +279,11 @@ fn newly_provisioned_defaults_are_verified_without_changing_regular_signup() {
         assert_eq!(page.total, 1);
         assert!(!page.users[0].active);
         assert!(!page.users[0].verified);
+        assert_eq!(page.active_total, 1);
+        let empty_page = crate::db::users::admin::list(conn, "no-such-user", 50).unwrap();
+        assert_eq!(empty_page.total, 0);
+        assert!(empty_page.users.is_empty());
+        assert_eq!(empty_page.active_total, 1);
         conn.batch_execute("DO $$ BEGIN ASSERT (SELECT count(*) FROM verification_tokens WHERE kind = 'sign_up' AND verified) = 2; END $$;")?;
         Ok(())
     });

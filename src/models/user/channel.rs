@@ -17,6 +17,40 @@ use actix_multipart::form::{json::Json as MpJson, tempfile::TempFile, MultipartF
 use actix_web::web;
 use serde::{Deserialize, Serialize};
 
+fn validate_channel_text(description: &str, support: &str) -> Result<(), ApiError> {
+    for (field, text) in [("Description", description), ("Support", support)] {
+        if text.chars().count() > 1_000 {
+            return Err(ApiError::BadRequest {
+                error_message: format!("{field} must not exceed 1000 characters"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod channel_text_limit_tests {
+    use super::validate_channel_text;
+
+    #[test]
+    fn accepts_optional_text_and_unicode_at_the_limit() {
+        assert!(validate_channel_text("", "").is_ok());
+        assert!(validate_channel_text(&"文".repeat(1_000), &"🙂".repeat(1_000)).is_ok());
+    }
+
+    #[test]
+    fn rejects_both_oversized_fields() {
+        for (description, support, field) in [
+            ("a".repeat(1_001), String::new(), "Description"),
+            (String::new(), "🙂".repeat(1_001), "Support"),
+        ] {
+            let error = validate_channel_text(&description, &support).unwrap_err();
+            assert!(matches!(error, crate::models::error::ApiError::BadRequest { .. }));
+            assert!(error.to_string().starts_with(field));
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Channel {
     pub uuid: String,
@@ -85,6 +119,8 @@ impl ChannelForm {
                 error_message: "forbidden".to_string(),
             });
         }
+
+        validate_channel_text(&self.channel.description, &self.channel.support)?;
 
         let display_name = self.channel.display_name.trim();
         if display_name.chars().count() > 100 {

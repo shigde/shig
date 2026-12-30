@@ -99,6 +99,8 @@ pub fn config_services(cfg: &mut web::ServiceConfig) {
                     )
                     .service(
                         web::scope("/channel")
+                            .service(user::channel_content::streams)
+                            .service(user::channel_content::replays)
                             .service(channel::get_channel)
                             .service(stream_preview::get_channel_stream_preview_list)
                             .service(user::recorded_video_preview::get_channel_recorded_video_preview_list),

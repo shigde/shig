@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod channel_content;
 pub mod device;
 pub mod error;
 pub mod federation;

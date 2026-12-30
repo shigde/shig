@@ -6,6 +6,7 @@ use actix_web::{get, web, HttpResponse};
 use serde::Deserialize;
 
 pub mod channel;
+pub mod channel_content;
 pub mod stream;
 pub mod stream_preview;
 pub mod recorded_video_preview;

@@ -7,6 +7,7 @@ use crate::models::error::ApiError;
 use actix_web::web::Data;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
+use diesel::prelude::*;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +18,7 @@ pub struct RecordedVideoPreview {
     pub description: String,
     pub support: String,
     pub date: NaiveDateTime,
+    pub published_at: Option<NaiveDateTime>,
     pub start_time: Option<NaiveDateTime>,
     pub end_time: Option<NaiveDateTime>,
     pub viewer: u64,
@@ -44,7 +46,7 @@ impl RecordedVideoPreview {
     ) -> Result<RecordedVideoPreview, ApiError> {
         let mut conn = pool.get()?;
         let stream = find_recorded_video_preview_by_uuid(&mut conn, stream_uuid, authenticated)?;
-        Ok(Self::from_dao(stream))
+        Ok(Self::with_publication_dates(&mut conn, vec![stream])?.remove(0))
     }
 
     pub(crate) fn fetch_all(
@@ -53,8 +55,7 @@ impl RecordedVideoPreview {
     ) -> Result<Vec<RecordedVideoPreview>, ApiError> {
         let mut conn = pool.get()?;
         let streams = find_all_recorded_video_previews(&mut conn, authenticated)?;
-        let return_list = streams.into_iter().map(|x| Self::from_dao(x)).collect();
-        Ok(return_list)
+        Self::with_publication_dates(&mut conn, streams)
     }
 
     pub(crate) fn fetch_all_by_channel(
@@ -64,8 +65,21 @@ impl RecordedVideoPreview {
     ) -> Result<Vec<RecordedVideoPreview>, ApiError> {
         let mut conn = pool.get()?;
         let streams = find_all_recorded_video_previews_by_channel(&mut conn, channel_uuid, authenticated)?;
-        let return_list = streams.into_iter().map(|x| Self::from_dao(x)).collect();
-        Ok(return_list)
+        Self::with_publication_dates(&mut conn, streams)
+    }
+
+    pub(crate) fn with_publication_dates(conn: &mut diesel::PgConnection, rows: Vec<RecordedVideoPreviewDAO>) -> Result<Vec<Self>, ApiError> {
+        use crate::db::schema::recorded_videos::dsl::{recorded_videos, uuid, published_at};
+        let ids: Vec<_> = rows.iter().map(|row| row.uuid.as_str()).collect();
+        let dates: std::collections::HashMap<String, Option<NaiveDateTime>> = recorded_videos
+            .filter(uuid.eq_any(ids)).select((uuid, published_at))
+            .load::<(String, Option<NaiveDateTime>)>(conn)?.into_iter().collect();
+        Ok(rows.into_iter().map(|row| {
+            let published = dates.get(&row.uuid).copied().flatten();
+            let mut preview = Self::from_dao(row);
+            preview.published_at = published;
+            preview
+        }).collect())
     }
 
     fn from_dao(dao: RecordedVideoPreviewDAO) -> Self {
@@ -76,6 +90,7 @@ impl RecordedVideoPreview {
             description: dao.description.unwrap_or("".to_string()),
             support: dao.support.unwrap_or("".to_string()),
             date: dao.date,
+            published_at: None,
             start_time: dao.start_time,
             end_time: dao.end_time,
             viewer: dao.view_count as u64,

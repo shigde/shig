@@ -30,6 +30,7 @@ impl StreamForm {
         principal: Principal,
         cgf: &web::Data<FilesConfig>,
     ) -> Result<Stream, ApiError> {
+        validate_stream_text(&self.stream.title, &self.stream.description, &self.stream.support)?;
         // Check if user is the owner of the stream
         if principal.user_uuid != self.stream.owner_uuid {
             return Err(ApiError::Forbidden {
@@ -110,6 +111,7 @@ impl StreamForm {
         principal: Principal,
         cgf: &web::Data<FilesConfig>,
     ) -> Result<Stream, ApiError> {
+        validate_stream_text(&self.stream.title, &self.stream.description, &self.stream.support)?;
         let mut conn = pool.get()?;
         let stream_uuid = self.stream.uuid.clone();
         let current_stream_dao = find_full_stream_by_uuid(&mut conn, stream_uuid.clone())?;
@@ -207,6 +209,45 @@ impl StreamForm {
         sync_guests(conn, stream_id, &self.stream.guest_uuids, &principal)?;
         Ok(stream_response)
         })
+    }
+}
+
+fn validate_stream_text(title: &str, description: &str, support: &str) -> Result<(), ApiError> {
+    for (field, value, limit) in [
+        ("Title", title, 120),
+        ("Description", description, 10_000),
+        ("Support", support, 1_000),
+    ] {
+        if value.chars().count() > limit {
+            return Err(ApiError::BadRequest {
+                error_message: format!("{field} must not exceed {limit} characters"),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod text_limit_tests {
+    use super::validate_stream_text;
+
+    #[test]
+    fn accepts_limits_and_optional_empty_text() {
+        assert!(validate_stream_text(&"ä".repeat(120), &"文".repeat(10_000), &"🙂".repeat(1_000)).is_ok());
+        assert!(validate_stream_text("Title", "", "").is_ok());
+    }
+
+    #[test]
+    fn rejects_each_oversized_field() {
+        for (title, description, support, field) in [
+            ("a".repeat(121), String::new(), String::new(), "Title"),
+            ("Title".into(), "a".repeat(10_001), String::new(), "Description"),
+            ("Title".into(), String::new(), "a".repeat(1_001), "Support"),
+        ] {
+            let error = validate_stream_text(&title, &description, &support).unwrap_err();
+            assert!(matches!(error, crate::models::error::ApiError::BadRequest { .. }));
+            assert!(error.to_string().starts_with(field));
+        }
     }
 }
 

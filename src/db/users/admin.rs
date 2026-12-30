@@ -31,6 +31,7 @@ fn serialize_utc<S: serde::Serializer>(
 pub struct UserPage {
     pub users: Vec<AdminUser>,
     pub total: i64,
+    pub active_total: i64,
 }
 
 pub fn list(conn: &mut PgConnection, search: &str, offset: i64) -> DbResult<UserPage> {
@@ -50,6 +51,7 @@ pub fn list(conn: &mut PgConnection, search: &str, offset: i64) -> DbResult<User
         )
     };
     let total = query().count().get_result(conn)?;
+    let active_total = users::table.filter(users::active.eq(true)).count().get_result(conn)?;
     let users = query()
         .select((
             users::user_uuid,
@@ -72,7 +74,7 @@ pub fn list(conn: &mut PgConnection, search: &str, offset: i64) -> DbResult<User
         .limit(50)
         .offset(offset)
         .load::<AdminUser>(conn)?;
-    Ok(UserPage { users, total })
+    Ok(UserPage { users, total, active_total })
 }
 
 pub fn set_active(conn: &mut PgConnection, uuid: &str, enabled: bool) -> DbResult<bool> {
