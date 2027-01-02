@@ -108,6 +108,9 @@ async fn nodeinfo_links(identity: Identity) -> Result<HttpResponse, ApiError> {
     Ok(HttpResponse::Ok().json(json!({"links": [{
         "rel": "http://nodeinfo.diaspora.software/ns/schema/2.0",
         "href": format!("{}/nodeinfo/2.0", instance.local.base_url)
+    }, {
+        "rel": crate::api::admin::federation::search::APPLICATION_REL,
+        "href": instance.local.id
     }]})))
 }
 

@@ -1,3 +1,5 @@
+pub mod inbox;
+
 use crate::db::error::DbResult;
 use crate::db::instances::create::upsert_new_instance;
 use crate::db::user_roles::Role;

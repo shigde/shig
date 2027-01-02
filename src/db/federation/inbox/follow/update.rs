@@ -58,10 +58,11 @@ pub fn decide(
         }
         let source = diesel::sql_query(
             "SELECT r.activity_id, r.status, a.actor_iri AS follower_iri,
-                    COALESCE(a.shared_inbox_iri, a.inbox_iri) AS inbox
+                    r.verified_instance_inbox AS inbox
              FROM federation_follow_requests r JOIN actors a ON a.id=r.follower_actor_id
              JOIN instances i ON i.actor_id=r.target_actor_id AND i.is_home
-             WHERE r.id=$1 AND r.target_actor_id=$2 FOR UPDATE OF r",
+             WHERE r.id=$1 AND r.target_actor_id=$2 AND r.verified_instance_inbox IS NOT NULL
+                AND a.actor_type='Application' FOR UPDATE OF r",
         ).bind::<BigInt, _>(id).bind::<Integer, _>(local.actor_id).get_result::<Source>(conn).optional()?;
         let Some(source) = source else { return Ok(DecisionOutcome::NotFound); };
         let status = match decision { FollowDecision::Accept => "accepted", FollowDecision::Reject => "rejected" };
@@ -86,8 +87,22 @@ pub fn decide(
         { return Err(DbError::from("Invalid stored follower inbox")); }
         diesel::sql_query("UPDATE federation_follow_requests SET status=$2, decided_at=timezone('UTC', now()), decided_by_user_id=$3 WHERE id=$1")
             .bind::<BigInt, _>(id).bind::<Text, _>(status).bind::<Integer, _>(administrator).execute(conn)?;
-        diesel::sql_query("INSERT INTO federation_follow_responses (request_id, activity_id, payload, inbox) VALUES ($1,$2,$3,$4)")
-            .bind::<BigInt, _>(id).bind::<Text, _>(response_id.as_str()).bind::<Text, _>(payload).bind::<Text, _>(inbox).execute(conn)?;
+        crate::db::federation::outbox::follow::insert::enqueue_response(
+            conn, id, response_id.as_str(), &payload, &inbox,
+        )?;
         Ok(DecisionOutcome::Updated)
     })
+}
+
+/// Marks a stored request as accepted for a fixture without scheduling a response.
+pub fn accept_without_response(conn: &mut PgConnection, activity: &str, target: i32) -> DbResult<()> {
+    diesel::sql_query(
+        "UPDATE federation_follow_requests
+         SET status = 'accepted', decided_at = timezone('UTC', now())
+         WHERE activity_id = $1 AND target_actor_id = $2 AND status = 'pending'",
+    )
+    .bind::<Text, _>(activity)
+    .bind::<Integer, _>(target)
+    .execute(conn)?;
+    Ok(())
 }

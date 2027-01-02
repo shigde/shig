@@ -55,6 +55,13 @@ async fn rejects_unsigned_requests_before_database_access() {
         let response = test::call_service(&app, test::TestRequest::post().uri(path)
             .set_json(json!({"type":"Follow", "id":"https://remote.example/follow/1", "actor":"https://remote.example/actor", "object":"https://example.org/federation/accounts/shig"})).to_request()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for kind in ["Accept", "Reject"] {
+            let response = test::call_service(&app, test::TestRequest::post().uri(path)
+                .set_json(json!({"type":kind, "id":"https://remote.example/decision/1",
+                    "actor":"https://remote.example/actor",
+                    "object":"https://example.org/federation/activities/follow/1"})).to_request()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 }
 

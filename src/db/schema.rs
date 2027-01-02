@@ -356,6 +356,23 @@ diesel::joinable!(users -> actors (actor_id));
 diesel::joinable!(users -> user_roles (user_role_id));
 diesel::joinable!(verification_tokens -> users (user_id));
 
+diesel::table! {
+    federation_following (local_actor_id, remote_actor) {
+        local_actor_id -> Int4,
+        remote_actor -> Text,
+        activity_id -> Text,
+        inbox -> Text,
+        name -> Text,
+        domain -> Text,
+        status -> Text,
+        attempts -> Int4,
+        next_attempt_at -> Nullable<Timestamptz>,
+        instance_verified -> Bool,
+    }
+}
+
+diesel::joinable!(federation_following -> actors (local_actor_id));
+
 diesel::allow_tables_to_appear_in_same_query!(
     recorded_videos,
     messages,
@@ -370,6 +387,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     channels,
     devices,
     device_grants,
+    federation_following,
     friend_roles,
     instances,
     lobbies,

@@ -1,0 +1,2 @@
+ALTER TABLE federation_following DROP COLUMN instance_verified;
+ALTER TABLE federation_follow_requests DROP COLUMN verified_instance_inbox;

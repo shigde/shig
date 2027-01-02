@@ -1,6 +1,6 @@
 use super::{remote_actor_document::RemoteActorDocument, ActorKind};
 use crate::{
-    db::{actors::upsert, actors::Actor as ActorRecord, error::DbErrorKind},
+    db::{actors::{upsert, Actor as ActorRecord, ActorType}, error::DbErrorKind},
     models::federation::context::FederationContext,
     models::error::ApiError,
 };
@@ -31,6 +31,10 @@ fn invalid() -> ApiError {
 impl RemoteActor {
     pub fn database_id(&self) -> i32 {
         self.record.id
+    }
+
+    pub fn is_application(&self) -> bool {
+        self.record.actor_type == ActorType::Application.val()
     }
 
     fn from_record(record: ActorRecord) -> Result<Self, ApiError> {

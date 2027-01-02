@@ -90,3 +90,27 @@ pub fn insert_new_actor(
 
     Ok(actor)
 }
+
+pub fn ensure_remote_application(
+    conn: &mut PgConnection, name: &str, iri: &str, inbox: &str,
+) -> DbResult<i32> {
+    use crate::db::schema::actors;
+    diesel::insert_into(actors::table)
+        .values((
+            actors::preferred_username.eq(name),
+            actors::actor_type.eq(ActorType::Application.val()),
+            actors::actor_iri.eq(iri),
+            actors::inbox_iri.eq(inbox),
+            actors::created_at.eq(Utc::now().naive_utc()),
+        ))
+        .on_conflict(actors::actor_iri)
+        .do_nothing()
+        .execute(conn)?;
+    Ok(actors::table
+        .filter(actors::actor_iri.eq(iri))
+        .filter(actors::actor_type.eq(ActorType::Application.val()))
+        .filter(actors::inbox_iri.eq(inbox))
+        .filter(actors::private_key.is_null())
+        .select(actors::id)
+        .get_result(conn)?)
+}

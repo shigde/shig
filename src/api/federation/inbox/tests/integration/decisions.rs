@@ -40,6 +40,7 @@ pub(super) async fn run(pool: &db::DbPool, local: &LocalActor, remote_id: i32) {
                 &activity,
                 remote_id,
                 local.actor_id,
+                "https://remote.example/inbox",
             )
             .unwrap();
             diesel::sql_query("SELECT id FROM federation_follow_requests WHERE activity_id=$1")
@@ -257,6 +258,7 @@ pub(super) async fn run(pool: &db::DbPool, local: &LocalActor, remote_id: i32) {
         "https://remote.example/follow/admin-accept",
         remote_id,
         local.actor_id,
+        "https://remote.example/inbox",
     )
     .unwrap();
     let unchanged: serde_json::Value = test::call_and_read_body_json(&app, detail(accept_id)).await;

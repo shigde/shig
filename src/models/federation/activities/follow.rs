@@ -1,5 +1,6 @@
 use crate::{
-    db::federation::inbox::follow::insert::insert_pending,
+    api::admin::federation::search::{instance_follow_required, verify_instance_sender},
+    db::federation::inbox::follow::insert::{already_verified, insert_pending},
     models::federation::{context::FederationContext, actors::RemoteActor},
     models::error::ApiError,
 };
@@ -11,6 +12,7 @@ use activitypub_federation::{
 };
 use activitystreams_kinds::activity::FollowType;
 use serde::{Deserialize, Serialize};
+use diesel::Connection;
 use url::Url;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,22 +48,47 @@ impl ActivityHandler for Follow {
             .ok_or_else(|| ApiError::NotFound {
                 error_message: "Verified remote actor not found".into(),
             })?;
+        if !actor.is_application() {
+            return Err(instance_follow_required());
+        }
         let follower = actor.database_id();
         let target = data.local.actor_id;
         let pool = data.pool.clone();
-        actix_web::web::block(move || {
+        let activity = self.id.clone();
+        let verified = actix_web::web::block(move || {
             let mut conn = pool.get()?;
-            insert_pending(
-                &mut conn,
-                self.id.as_str(),
-                follower,
-                target,
-            )
+            already_verified(&mut conn, activity.as_str(), follower, target)
+        }).await.map_err(|_| persistence_error())??;
+        if verified {
+            return Ok(());
+        }
+        let verified_inbox = verify_instance_sender(self.actor.inner()).await?;
+        let pool = data.pool.clone();
+        let saved = actix_web::web::block(move || -> crate::db::error::DbResult<bool> {
+            use crate::db::federation::following::actions;
+            let mut conn = pool.get()?;
+            conn.transaction(|conn| {
+                actions::lock(conn, target)?;
+                if let Some(domain) = self.actor.inner().domain() {
+                    if actions::read::restriction(conn, target, domain)?.blocked {
+                        return Ok(false);
+                    }
+                }
+                insert_pending(
+                    conn, self.id.as_str(), follower, target, verified_inbox.as_str(),
+                )?;
+                Ok(true)
+            })
         })
         .await
-        .map_err(|_| ApiError::InternalServerError {
-            error_message: "Follow persistence failed".into(),
-        })??;
+        .map_err(|_| persistence_error())??;
+        if !saved {
+            return Err(ApiError::Forbidden { error_message: "This instance is blocked.".into() });
+        }
         Ok(())
     }
+}
+
+fn persistence_error() -> ApiError {
+    ApiError::InternalServerError { error_message: "Follow persistence failed".into() }
 }

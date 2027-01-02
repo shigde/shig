@@ -16,7 +16,7 @@ mod server;
 mod sfu;
 mod util;
 
-use crate::db::fixtures::insert_fixtures;
+use crate::db::fixtures::{inbox as inbox_fixtures, insert_fixtures};
 use crate::db::{build_pool, run_migrations};
 use crate::relay::{new_relay_server, start_moq_udp_only};
 use crate::sfu::{Sfu, Shutdown};
@@ -40,6 +40,10 @@ struct Cli {
 
     #[arg(short, long, default_value_t = String::from("config/default.toml"))]
     config: String,
+
+    /// Update the local inbox and federation fixtures, then exit.
+    #[arg(long, value_enum)]
+    inbox_fixtures: Option<inbox_fixtures::Mode>,
 }
 
 fn main() {
@@ -86,6 +90,21 @@ fn main() {
         if let Err(e) = run_migrations(&mut conn) {
             log::error!("failed to run migrations: {}", e);
             exit(1);
+        }
+
+        if let Some(mode) = cli.inbox_fixtures {
+            let result = if matches!(mode, inbox_fixtures::Mode::Clear) {
+                inbox_fixtures::apply(&mut conn, mode)
+            } else {
+                insert_fixtures(&mut conn, server_cfg.federation.clone())
+                    .and_then(|()| inbox_fixtures::apply(&mut conn, mode))
+            };
+            if let Err(error) = result {
+                log::error!("failed to update inbox fixtures: {error}");
+                exit(1);
+            }
+            log::info!("Inbox fixtures updated");
+            return;
         }
 
         if let Err(e) = insert_fixtures(&mut conn, server_cfg.federation.clone()) {

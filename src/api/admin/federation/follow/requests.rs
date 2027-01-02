@@ -14,6 +14,33 @@ pub struct RequestQuery {
     offset: i64,
 }
 
+#[get("/federation/followers")]
+pub async fn followers(
+    session: web::ReqData<Session>,
+    pool: web::Data<DbPool>,
+    query: web::Query<RequestQuery>,
+) -> Result<HttpResponse, ApiError> {
+    require_admin(&session)?;
+    if query.offset < 0 {
+        return Err(ApiError::BadRequest {
+            error_message: "Offset must not be negative".into(),
+        });
+    }
+    let pool = pool.get_ref().clone();
+    let offset = query.offset;
+    let page = web::block(move || {
+        let mut conn = pool.get()?;
+        crate::db::federation::inbox::follow::read::list_followers(&mut conn, offset)
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError {
+        error_message: "Follower lookup failed".into(),
+    })??;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(Body::new("ok", page)))
+}
+
 #[get("/federation/follow-requests/{id}")]
 pub async fn get_request(
     session: web::ReqData<Session>,

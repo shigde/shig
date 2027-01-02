@@ -65,3 +65,10 @@ pub fn run_migrations(
     connection.run_pending_migrations(MIGRATIONS)?;
     Ok(())
 }
+
+pub(super) fn lock_transaction(conn: &mut PgConnection, key: i64) -> error::DbResult<()> {
+    diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(key)
+        .execute(conn)?;
+    Ok(())
+}

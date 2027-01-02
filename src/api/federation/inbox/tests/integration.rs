@@ -208,6 +208,31 @@ async fn signed_follows_are_pending_deduplicated_and_never_automatically_accepte
     .await;
     let follow = json!({"@context":"https://www.w3.org/ns/activitystreams", "type":"Follow",
         "id":"https://remote.example/follow/1", "actor":signer.id, "object":local.id});
+    {
+        let mut conn = pool.get().unwrap();
+        diesel::sql_query("UPDATE actors SET actor_type='Person' WHERE id=$1")
+            .bind::<diesel::sql_types::Integer, _>(remote.database_id())
+            .execute(&mut conn).unwrap();
+    }
+    let response = test::call_service(
+        &app,
+        signed_request(&signer, "/federation/inbox", &follow, false)
+            .await
+            .to_request(),
+    ).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request_count(&pool), 0);
+    {
+        let mut conn = pool.get().unwrap();
+        diesel::sql_query("UPDATE actors SET actor_type='Application' WHERE id=$1")
+            .bind::<diesel::sql_types::Integer, _>(remote.database_id())
+            .execute(&mut conn).unwrap();
+        // Fixture for a previous verified delivery. Public discovery is tested separately.
+        db::federation::inbox::follow::insert::insert_pending(
+            &mut conn, follow["id"].as_str().unwrap(), remote.database_id(), local.actor_id,
+            "https://remote.example/inbox",
+        ).unwrap();
+    }
     let response = test::call_service(
         &app,
         signed_request(&signer, "/federation/inbox", &follow, false)
@@ -278,7 +303,7 @@ async fn signed_follows_are_pending_deduplicated_and_never_automatically_accepte
         &app,
         signed_request(&signer, "/federation/inbox", &follow, false)
             .await
-            .set_payload("tampered body")
+            .set_payload(r#"{"type":"Follow","tampered":true}"#)
             .to_request(),
     )
     .await;
@@ -383,10 +408,11 @@ async fn assert_pending_admin_listing(pool: &db::DbPool, local: &LocalActor, rem
         }
         diesel::sql_query(
             "INSERT INTO federation_follow_requests
-                 (activity_id, follower_actor_id, target_actor_id, status, decided_at)
+                 (activity_id, follower_actor_id, target_actor_id, status, decided_at, verified_instance_inbox)
              SELECT 'https://remote.example/follow/admin-' || n::text, $1, $2,
                     CASE n WHEN 1 THEN 'accepted' WHEN 2 THEN 'rejected' ELSE 'pending' END,
-                    CASE WHEN n <= 2 THEN timezone('UTC', now()) ELSE NULL END
+                    CASE WHEN n <= 2 THEN timezone('UTC', now()) ELSE NULL END,
+                    'https://remote.example/inbox'
              FROM generate_series(1, 52) AS n",
         )
         .bind::<diesel::sql_types::Integer, _>(remote_id)

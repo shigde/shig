@@ -246,6 +246,8 @@ async fn nodeinfo_links_to_versioned_metadata_without_invented_user_counts() {
         links["links"][0]["href"],
         "https://example.org/nodeinfo/2.0"
     );
+    assert_eq!(links["links"][1]["rel"], crate::api::admin::federation::search::APPLICATION_REL);
+    assert_eq!(links["links"][1]["href"], "https://example.org/federation/accounts/shig");
     let info: Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::get().uri("/nodeinfo/2.0").to_request(),
